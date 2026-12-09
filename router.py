@@ -27,8 +27,11 @@ DEFAULT_CONFIG = "router.json"
 DEFAULT_LOG = "router-log.jsonl"
 
 # Difficulty signals. A task is "hard" if it matches a hard keyword or is
-# long; "easy" if it matches an easy keyword and is short. Anything in
-# between is "medium" and goes to the default model.
+# long; "easy" if it matches an easy keyword and is short. A task matching
+# a medium keyword is "medium" and stays on the default model, even when
+# it is long: the keyword is an explicit statement that the work is
+# ordinary, so length alone must not push it to the strong model.
+# Anything with no signal is "medium" and goes to the default model.
 HARD_KEYWORDS = [
     "refactor", "architect", "design", "debug", "race condition",
     "security", "performance", "migrate", "redesign", "optimise",
@@ -38,6 +41,10 @@ EASY_KEYWORDS = [
     "typo", "rename", "format", "comment", "docstring", "readme",
     "spell", "whitespace", "sort", "lint fix", "bump version",
     "changelog", "add test for", "translate",
+]
+MEDIUM_KEYWORDS = [
+    "update", "review", "check", "investigate", "document", "explain",
+    "summarise", "summarize", "improve", "clean up",
 ]
 LONG_TASK_WORDS = 40
 
@@ -70,6 +77,7 @@ def default_config():
         "long_task_words": LONG_TASK_WORDS,
         "hard_keywords": HARD_KEYWORDS,
         "easy_keywords": EASY_KEYWORDS,
+        "medium_keywords": MEDIUM_KEYWORDS,
     }
 
 
@@ -92,16 +100,28 @@ def score_task(task, config):
     reasons = []
     hard_hits = [k for k in config.get("hard_keywords", []) if k in lowered]
     easy_hits = [k for k in config.get("easy_keywords", []) if k in lowered]
+    medium_hits = [
+        k for k in config.get("medium_keywords", []) if k in lowered
+    ]
     words = len(task.split())
 
     if hard_hits:
         reasons.append(f"hard keyword: {', '.join(hard_hits)}")
+    if medium_hits:
+        reasons.append(f"medium keyword: {', '.join(medium_hits)}")
     if words >= config.get("long_task_words", LONG_TASK_WORDS):
         reasons.append(f"long task ({words} words)")
     if easy_hits and not hard_hits:
         reasons.append(f"easy keyword: {', '.join(easy_hits)}")
 
-    if hard_hits or words >= config.get("long_task_words", LONG_TASK_WORDS):
+    if hard_hits:
+        return "hard", reasons
+    if medium_hits:
+        # A medium keyword is an explicit medium signal: it caps the
+        # task at the default model, so length alone cannot push it
+        # to the strong model.
+        return "medium", reasons
+    if words >= config.get("long_task_words", LONG_TASK_WORDS):
         return "hard", reasons
     if easy_hits:
         return "easy", reasons
