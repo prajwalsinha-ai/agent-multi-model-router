@@ -1,2 +1,128 @@
 # agent-multi-model-router
-Route agent tasks to the right model: easy jobs to a cheap model, hard jobs to a strong one, and log what it saved you
+
+Route agent tasks to the right model: easy jobs go to a cheap model, hard jobs go to a strong one, and every decision is logged so you can see what it saved you.
+
+No API calls, no network, no model is ever invoked. The router only *decides* and *records*. It works with any agent setup: Claude Code, Codex, Gemini CLI, or anything else.
+
+## Why
+
+Running every task on the strongest model is like taking a taxi to the corner shop. A typo fix does not need the best model in the world, and a production refactor should not go to the cheapest one. This tool makes that choice explicit, repeatable, and measurable.
+
+## Install
+
+Python 3.10+, no dependencies.
+
+```bash
+git clone https://github.com/prajwalsinha-ai/agent-multi-model-router
+cd agent-multi-model-router
+```
+
+## Use
+
+Route one task:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000
+```
+
+```text
+task: fix the typo in the README
+difficulty: easy (easy keyword: typo)
+model: cheap-model
+estimated cost: $0.0015
+saved vs always-strong: $0.0165
+logged to router-log.jsonl
+```
+
+A hard task goes the other way:
+
+```bash
+python3 router.py route --task "refactor the auth module to fix the race condition" --tokens 8000
+```
+
+```text
+difficulty: hard (hard keyword: refactor, race condition)
+model: strong-model
+```
+
+See the totals:
+
+```bash
+python3 router.py stats
+```
+
+```text
+tasks routed: 2
+  cheap-model: 1
+  strong-model: 1
+estimated spent: $0.0735
+estimated saved vs always using the strong model: $0.0165
+```
+
+List your models and prices:
+
+```bash
+python3 router.py models
+```
+
+## How routing works
+
+1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
+2. **Long tasks** (40+ words by default) go to the strong model too.
+3. **Easy keywords** (typo, rename, format, comment, readme, sort...) send a task to the cheap model.
+4. Everything else goes to the **default model** (cheap, unless you change it).
+
+Hard beats easy when both match. Every rule is in `router.json`, so edit the keywords, the word limit, the models, and the prices to match your own setup.
+
+## Configure your own models
+
+Edit `router.json`. The prices shipped are **example values only**, set them to your real prices:
+
+```json
+{
+  "models": {
+    "cheap": {
+      "name": "claude-haiku-4-5",
+      "price_per_1m_input_usd": 1.00,
+      "price_per_1m_output_usd": 5.00
+    },
+    "strong": {
+      "name": "claude-opus-4-5",
+      "price_per_1m_input_usd": 5.00,
+      "price_per_1m_output_usd": 25.00
+    }
+  },
+  "default_model": "cheap",
+  "long_task_words": 40
+}
+```
+
+Cost estimates assume half the tokens are input and half are output. They are a planning aid, not a bill. Run `stats` weekly and compare with your real provider bill.
+
+## The log
+
+Every `route` call appends one JSON line to `router-log.jsonl`:
+
+```json
+{"timestamp": "2026-12-09T05:45:00+00:00", "task": "fix the typo in the README", "difficulty": "easy", "reasons": ["easy keyword: typo"], "model": "cheap-model", "model_key": "cheap", "tokens": 2000, "estimated_cost_usd": 0.0015, "saved_vs_strong_usd": 0.0165}
+```
+
+Keep the log in git or back it up, it is your savings record.
+
+## Tests
+
+```bash
+python3 -m pytest test_router.py -v
+```
+
+12 tests: routing decisions, hard-beats-easy, long-task rule, cost maths, log round-trip, stats and savings, config validation, and the CLI end to end.
+
+## Limits
+
+- Keyword routing is a heuristic, not intelligence. A task can say "refactor" and still be trivial, or say "fix the typo" and hide a real bug. The router gives you a default, you can always override it.
+- Cost estimates depend on the prices you enter and the token counts you pass. Unknown tokens mean unknown cost.
+- The router never calls a model, so it cannot know if the chosen model actually succeeded. Pair it with a failure log if you want that signal.
+
+## License
+
+MIT
