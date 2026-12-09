@@ -74,6 +74,56 @@ def test_route_logs_and_saves(tmp_path, config):
     assert saved[0]["task"] == "fix the typo in the README"
 
 
+def test_override_forces_strong_for_easy_task(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), override="strong")
+    # Easy task by scoring, but the override forces the strong model.
+    assert record["difficulty"] == "easy"
+    assert record["model_key"] == "strong"
+    assert record["override"] is True
+    saved = router.read_log(str(log))
+    assert len(saved) == 1
+    assert saved[0]["override"] is True
+    assert saved[0]["model_key"] == "strong"
+
+
+def test_override_cheap_for_hard_task(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("refactor the auth module", 2000, config,
+                          str(log), override="cheap")
+    assert record["difficulty"] == "hard"
+    assert record["model_key"] == "cheap"
+    assert record["override"] is True
+
+
+def test_no_override_is_not_flagged(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config, str(log))
+    assert "override" not in record
+
+
+def test_bad_override_rejected(tmp_path, config):
+    with pytest.raises(ValueError):
+        router.route("fix the typo in the README", 2000, config,
+                     str(tmp_path / "log.jsonl"), override="medium")
+
+
+def test_cli_override(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "2000",
+         "--override", "strong", "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "strong-model" in out.stdout
+    assert "overridden" in out.stdout
+    saved = router.read_log(str(log))
+    assert saved[0]["override"] is True
+
+
 def test_stats_counts_savings(tmp_path, config):
     log = tmp_path / "log.jsonl"
     router.route("fix the typo in the README", 1_000_000, config, str(log))
