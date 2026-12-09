@@ -9,6 +9,7 @@ model itself, so it works with any agent setup.
 Usage:
     python3 router.py route --task "fix the typo in README" [--tokens 2000]
     python3 router.py route --task "refactor the auth module" --tokens 8000
+    python3 router.py route --task "fix the typo in README" --override strong
     python3 router.py stats [--log router-log.jsonl]
     python3 router.py models [--config router.json]
 """
@@ -127,9 +128,20 @@ def estimate_cost(model, tokens, config):
     )
 
 
-def route(task, tokens, config, log_path):
+def route(task, tokens, config, log_path, override=None):
+    """Route one task and log the decision.
+
+    override: None, or "cheap"/"strong" to force that model regardless of
+    the scored difficulty. An override is flagged in the log record.
+    """
+    if override is not None and override not in ("cheap", "strong"):
+        raise ValueError("override must be 'cheap' or 'strong'")
     difficulty, reasons = score_task(task, config)
-    model_key = pick_model(difficulty, config)
+    if override is not None:
+        model_key = override
+        reasons = reasons + [f"override: forced to {override}"]
+    else:
+        model_key = pick_model(difficulty, config)
     model = config["models"][model_key]
     cost = estimate_cost(model_key, tokens, config)
     strong_cost = estimate_cost("strong", tokens, config)
@@ -146,6 +158,8 @@ def route(task, tokens, config, log_path):
         "estimated_cost_usd": cost,
         "saved_vs_strong_usd": saved,
     }
+    if override is not None:
+        record["override"] = True
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
     return record
@@ -182,10 +196,13 @@ def summarise(records):
 
 def cmd_route(args):
     config = load_config(args.config)
-    record = route(args.task, args.tokens, config, args.log)
+    record = route(args.task, args.tokens, config, args.log,
+                   override=args.override)
     print(f"task: {record['task']}")
     print(f"difficulty: {record['difficulty']} ({'; '.join(record['reasons'])})")
     print(f"model: {record['model']}")
+    if record.get("override"):
+        print(f"overridden: routing decision forced to {record['model']}")
     if args.tokens:
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
@@ -229,6 +246,9 @@ def main(argv=None):
     p_route.add_argument("--task", required=True, help="The task in plain words")
     p_route.add_argument("--tokens", type=int, default=0,
                          help="Expected tokens (0 = unknown)")
+    p_route.add_argument("--override", choices=["cheap", "strong"],
+                         default=None,
+                         help="Force this model, ignoring the scored difficulty")
     p_route.add_argument("--config", default=DEFAULT_CONFIG)
     p_route.add_argument("--log", default=DEFAULT_LOG)
     p_route.set_defaults(func=cmd_route)
