@@ -12,10 +12,12 @@ Usage:
     python3 router.py route --task "fix the typo in README" --override strong
     python3 router.py route --task "fix the typo in README" --dry-run
     python3 router.py stats [--log router-log.jsonl]
+    python3 router.py export --format csv [--log router-log.jsonl] [--out log.csv]
     python3 router.py models [--config router.json]
 """
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -279,6 +281,52 @@ def cmd_stats(args):
     return 0
 
 
+EXPORT_COLUMNS = [
+    "timestamp",
+    "task",
+    "difficulty",
+    "model",
+    "tokens",
+    "cost",
+    "saved",
+]
+
+
+def export_csv(records, out):
+    """Write the log records as CSV.
+
+    Columns are timestamp, task, difficulty, model, tokens, cost and
+    saved, where cost is the estimated cost and saved is the saving
+    versus always using the strong model. The csv module quotes fields
+    as needed, so a task containing commas round-trips intact.
+    """
+    writer = csv.DictWriter(out, fieldnames=EXPORT_COLUMNS)
+    writer.writeheader()
+    for r in records:
+        writer.writerow(
+            {
+                "timestamp": r.get("timestamp", ""),
+                "task": r.get("task", ""),
+                "difficulty": r.get("difficulty", ""),
+                "model": r.get("model", ""),
+                "tokens": r.get("tokens", 0),
+                "cost": r.get("estimated_cost_usd", 0.0),
+                "saved": r.get("saved_vs_strong_usd", 0.0),
+            }
+        )
+
+
+def cmd_export(args):
+    records = read_log(args.log)
+    if args.out:
+        with open(args.out, "w", newline="", encoding="utf-8") as f:
+            export_csv(records, f)
+        print(f"exported {len(records)} tasks to {args.out}")
+    else:
+        export_csv(records, sys.stdout)
+    return 0
+
+
 def cmd_models(args):
     config = load_config(args.config)
     for key, model in config["models"].items():
@@ -313,6 +361,16 @@ def main(argv=None):
     p_stats = sub.add_parser("stats", help="Show routing totals and savings")
     p_stats.add_argument("--log", default=DEFAULT_LOG)
     p_stats.set_defaults(func=cmd_stats)
+
+    p_export = sub.add_parser(
+        "export", help="Dump the routing log as CSV"
+    )
+    p_export.add_argument("--format", choices=["csv"], default="csv",
+                          help="Output format (only csv for now)")
+    p_export.add_argument("--log", default=DEFAULT_LOG)
+    p_export.add_argument("--out", default=None,
+                          help="Write to this file instead of stdout")
+    p_export.set_defaults(func=cmd_export)
 
     p_models = sub.add_parser("models", help="List configured models and prices")
     p_models.add_argument("--config", default=DEFAULT_CONFIG)
