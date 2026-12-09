@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""agent-multi-model-router: send easy agent tasks to a cheap model,
+hard tasks to a strong model, and log what it saved you.
+
+Stdlib only. No API calls, no network. The router only *decides* which
+model a task should go to and records the decision; it never calls a
+model itself, so it works with any agent setup.
+
+Usage:
+    python3 router.py route --task "fix the typo in README" [--tokens 2000]
+    python3 router.py route --task "refactor the auth module" --tokens 8000
+    python3 router.py stats [--log router-log.jsonl]
+    python3 router.py models [--config router.json]
+"""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+DEFAULT_CONFIG = "router.json"
+DEFAULT_LOG = "router-log.jsonl"
+
+# Difficulty signals. A task is "hard" if it matches a hard keyword or is
+# long; "easy" if it matches an easy keyword and is short. Anything in
+# between is "medium" and goes to the default model.
+HARD_KEYWORDS = [
+    "refactor", "architect", "design", "debug", "race condition",
+    "security", "performance", "migrate", "redesign", "optimise",
+    "optimize", "deadlock", "memory leak", "production", "incident",
+]
+EASY_KEYWORDS = [
+    "typo", "rename", "format", "comment", "docstring", "readme",
+    "spell", "whitespace", "sort", "lint fix", "bump version",
+    "changelog", "add test for", "translate",
+]
+LONG_TASK_WORDS = 40
+
+
+def load_config(path):
+    """Load router.json. Missing file -> built-in example config."""
+    if not os.path.exists(path):
+        return default_config()
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+    validate_config(config)
+    return config
+
+
+def default_config():
+    return {
+        "models": {
+            "cheap": {
+                "name": "cheap-model",
+                "price_per_1m_input_usd": 0.25,
+                "price_per_1m_output_usd": 1.25,
+            },
+            "strong": {
+                "name": "strong-model",
+                "price_per_1m_input_usd": 3.00,
+                "price_per_1m_output_usd": 15.00,
+            },
+        },
+        "default_model": "cheap",
+        "long_task_words": LONG_TASK_WORDS,
+        "hard_keywords": HARD_KEYWORDS,
+        "easy_keywords": EASY_KEYWORDS,
+    }
+
+
+def validate_config(config):
+    models = config.get("models", {})
+    if "cheap" not in models or "strong" not in models:
+        raise ValueError("config must define 'cheap' and 'strong' models")
+    for key in ("cheap", "strong"):
+        model = models[key]
+        for field in ("name", "price_per_1m_input_usd", "price_per_1m_output_usd"):
+            if field not in model:
+                raise ValueError(f"model '{key}' is missing '{field}'")
+    if config.get("default_model", "cheap") not in models:
+        raise ValueError("default_model must be one of the configured models")
+
+
+def score_task(task, config):
+    """Return (difficulty, reasons). Difficulty is easy, medium or hard."""
+    lowered = task.lower()
+    reasons = []
+    hard_hits = [k for k in config.get("hard_keywords", []) if k in lowered]
+    easy_hits = [k for k in config.get("easy_keywords", []) if k in lowered]
+    words = len(task.split())
+
+    if hard_hits:
+        reasons.append(f"hard keyword: {', '.join(hard_hits)}")
+    if words >= config.get("long_task_words", LONG_TASK_WORDS):
+        reasons.append(f"long task ({words} words)")
+    if easy_hits and not hard_hits:
+        reasons.append(f"easy keyword: {', '.join(easy_hits)}")
+
+    if hard_hits or words >= config.get("long_task_words", LONG_TASK_WORDS):
+        return "hard", reasons
+    if easy_hits:
+        return "easy", reasons
+    return "medium", ["no strong signal"]
+
+
+def pick_model(difficulty, config):
+    if difficulty == "hard":
+        return "strong"
+    if difficulty == "easy":
+        return "cheap"
+    return config.get("default_model", "cheap")
+
+
+def estimate_cost(model, tokens, config):
+    """Rough cost in USD. Assumes half the tokens are input, half output.
+    Returns 0.0 when tokens is unknown; the estimate is a planning aid,
+    not a bill."""
+    if not tokens:
+        return 0.0
+    entry = config["models"][model]
+    half = tokens / 2
+    return round(
+        half / 1_000_000 * entry["price_per_1m_input_usd"]
+        + half / 1_000_000 * entry["price_per_1m_output_usd"],
+        6,
+    )
+
+
+def route(task, tokens, config, log_path):
+    difficulty, reasons = score_task(task, config)
+    model_key = pick_model(difficulty, config)
+    model = config["models"][model_key]
+    cost = estimate_cost(model_key, tokens, config)
+    strong_cost = estimate_cost("strong", tokens, config)
+    saved = round(strong_cost - cost, 6) if tokens else 0.0
+
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "task": task,
+        "difficulty": difficulty,
+        "reasons": reasons,
+        "model": model["name"],
+        "model_key": model_key,
+        "tokens": tokens,
+        "estimated_cost_usd": cost,
+        "saved_vs_strong_usd": saved,
+    }
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+    return record
+
+
+def read_log(log_path):
+    records = []
+    if not os.path.exists(log_path):
+        return records
+    with open(log_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return records
+
+
+def summarise(records):
+    total = len(records)
+    by_model = {}
+    spent = 0.0
+    saved = 0.0
+    for r in records:
+        by_model[r["model"]] = by_model.get(r["model"], 0) + 1
+        spent += r.get("estimated_cost_usd", 0.0)
+        saved += r.get("saved_vs_strong_usd", 0.0)
+    return {
+        "tasks": total,
+        "by_model": by_model,
+        "estimated_spent_usd": round(spent, 4),
+        "estimated_saved_vs_all_strong_usd": round(saved, 4),
+    }
+
+
+def cmd_route(args):
+    config = load_config(args.config)
+    record = route(args.task, args.tokens, config, args.log)
+    print(f"task: {record['task']}")
+    print(f"difficulty: {record['difficulty']} ({'; '.join(record['reasons'])})")
+    print(f"model: {record['model']}")
+    if args.tokens:
+        print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
+        print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
+    print(f"logged to {args.log}")
+    return 0
+
+
+def cmd_stats(args):
+    records = read_log(args.log)
+    summary = summarise(records)
+    print(f"tasks routed: {summary['tasks']}")
+    for model, count in summary["by_model"].items():
+        print(f"  {model}: {count}")
+    print(f"estimated spent: ${summary['estimated_spent_usd']:.4f}")
+    print(
+        "estimated saved vs always using the strong model: "
+        f"${summary['estimated_saved_vs_all_strong_usd']:.4f}"
+    )
+    return 0
+
+
+def cmd_models(args):
+    config = load_config(args.config)
+    for key, model in config["models"].items():
+        print(
+            f"{key}: {model['name']} "
+            f"(${model['price_per_1m_input_usd']}/1M input, "
+            f"${model['price_per_1m_output_usd']}/1M output)"
+        )
+    print(f"default: {config.get('default_model', 'cheap')}")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Route agent tasks to the right model and log the saving."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_route = sub.add_parser("route", help="Route one task to a model")
+    p_route.add_argument("--task", required=True, help="The task in plain words")
+    p_route.add_argument("--tokens", type=int, default=0,
+                         help="Expected tokens (0 = unknown)")
+    p_route.add_argument("--config", default=DEFAULT_CONFIG)
+    p_route.add_argument("--log", default=DEFAULT_LOG)
+    p_route.set_defaults(func=cmd_route)
+
+    p_stats = sub.add_parser("stats", help="Show routing totals and savings")
+    p_stats.add_argument("--log", default=DEFAULT_LOG)
+    p_stats.set_defaults(func=cmd_stats)
+
+    p_models = sub.add_parser("models", help="List configured models and prices")
+    p_models.add_argument("--config", default=DEFAULT_CONFIG)
+    p_models.set_defaults(func=cmd_models)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
