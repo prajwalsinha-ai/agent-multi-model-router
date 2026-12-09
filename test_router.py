@@ -124,6 +124,44 @@ def test_cli_override(tmp_path):
     assert saved[0]["override"] is True
 
 
+def test_dry_run_writes_nothing(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    router.route("fix the typo in the README", 2000, config, str(log))
+    before = log.read_text(encoding="utf-8")
+    record = router.route("refactor the auth module", 2000, config,
+                          str(log), dry_run=True)
+    # The decision is still computed and returned...
+    assert record["model_key"] == "strong"
+    assert record["dry_run"] is True
+    # ...but the log file is byte-for-byte unchanged.
+    assert log.read_text(encoding="utf-8") == before
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_cli_dry_run(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "2000",
+         "--dry-run", "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "cheap-model" in out.stdout
+    assert "dry run: decision not logged" in out.stdout
+    assert "logged to" not in out.stdout
+    assert not log.exists()
+
+
+def test_dry_run_with_override(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), override="strong", dry_run=True)
+    assert record["model_key"] == "strong"
+    assert record["override"] is True
+    assert not log.exists()
+
+
 def test_stats_counts_savings(tmp_path, config):
     log = tmp_path / "log.jsonl"
     router.route("fix the typo in the README", 1_000_000, config, str(log))
