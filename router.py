@@ -10,6 +10,7 @@ Usage:
     python3 router.py route --task "fix the typo in README" [--tokens 2000]
     python3 router.py route --task "refactor the auth module" --tokens 8000
     python3 router.py route --task "fix the typo in README" --override strong
+    python3 router.py route --task "fix the typo in README" --dry-run
     python3 router.py stats [--log router-log.jsonl]
     python3 router.py models [--config router.json]
 """
@@ -128,11 +129,12 @@ def estimate_cost(model, tokens, config):
     )
 
 
-def route(task, tokens, config, log_path, override=None):
+def route(task, tokens, config, log_path, override=None, dry_run=False):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"strong" to force that model regardless of
     the scored difficulty. An override is flagged in the log record.
+    dry_run: when True, return the decision without writing to the log.
     """
     if override is not None and override not in ("cheap", "strong"):
         raise ValueError("override must be 'cheap' or 'strong'")
@@ -160,8 +162,11 @@ def route(task, tokens, config, log_path, override=None):
     }
     if override is not None:
         record["override"] = True
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    if dry_run:
+        record["dry_run"] = True
+    else:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
     return record
 
 
@@ -197,7 +202,7 @@ def summarise(records):
 def cmd_route(args):
     config = load_config(args.config)
     record = route(args.task, args.tokens, config, args.log,
-                   override=args.override)
+                   override=args.override, dry_run=args.dry_run)
     print(f"task: {record['task']}")
     print(f"difficulty: {record['difficulty']} ({'; '.join(record['reasons'])})")
     print(f"model: {record['model']}")
@@ -206,7 +211,10 @@ def cmd_route(args):
     if args.tokens:
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
-    print(f"logged to {args.log}")
+    if args.dry_run:
+        print("dry run: decision not logged")
+    else:
+        print(f"logged to {args.log}")
     return 0
 
 
@@ -249,6 +257,8 @@ def main(argv=None):
     p_route.add_argument("--override", choices=["cheap", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
+    p_route.add_argument("--dry-run", action="store_true",
+                         help="Print the routing decision without logging it")
     p_route.add_argument("--config", default=DEFAULT_CONFIG)
     p_route.add_argument("--log", default=DEFAULT_LOG)
     p_route.set_defaults(func=cmd_route)
