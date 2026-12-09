@@ -1,0 +1,21 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python3 -m pytest test_router.py -v
+      - name: Self-check
+        run: |
+          python3 router.py route --task "fix the typo in the README" --tokens 2000 --log /tmp/router-log.jsonl
+          python3 router.py route --task "refactor the auth module" --tokens 8000 --log /tmp/router-log.jsonl
+          python3 router.py stats --log /tmp/router-log.jsonl
