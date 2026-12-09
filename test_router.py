@@ -4,6 +4,8 @@ Covers routing decisions, cost maths, stats, and the log round-trip.
 No network, no model calls.
 """
 
+import csv
+import io
 import json
 import os
 import subprocess
@@ -249,6 +251,60 @@ def test_cli_stats_shows_weekly_breakdown(tmp_path):
     assert "weekly breakdown:" in out.stdout
     assert "2026-W50: 1 tasks" in out.stdout
     assert "2026-W49: 1 tasks" in out.stdout
+
+
+def test_export_csv_round_trips_log_rows(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    router.route("fix the typo in the README, again", 1_000_000, config, str(log))
+    router.route("refactor the auth module", 1_000_000, config, str(log))
+    original = router.read_log(str(log))
+
+    buf = io.StringIO()
+    router.export_csv(original, buf)
+    buf.seek(0)
+    rows = list(csv.DictReader(buf))
+    assert len(rows) == 2
+    assert rows[0]["task"] == "fix the typo in the README, again"
+    assert rows[0]["difficulty"] == "easy"
+    assert rows[0]["model"] == "cheap-model"
+    assert rows[0]["tokens"] == "1000000"
+    assert rows[0]["cost"] == "0.75"
+    assert rows[0]["saved"] == "8.25"
+    assert rows[1]["task"] == "refactor the auth module"
+    assert rows[1]["difficulty"] == "hard"
+    assert rows[1]["model"] == "strong-model"
+    assert rows[1]["saved"] == "0.0"
+    # Every column of every row matches the source record.
+    for row, record in zip(rows, original):
+        assert row["timestamp"] == record["timestamp"]
+        assert row["task"] == record["task"]
+        assert row["difficulty"] == record["difficulty"]
+        assert row["model"] == record["model"]
+        assert int(row["tokens"]) == record["tokens"]
+        assert float(row["cost"]) == record["estimated_cost_usd"]
+        assert float(row["saved"]) == record["saved_vs_strong_usd"]
+
+
+def test_cli_export_csv(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out_csv = tmp_path / "log.csv"
+    here = os.path.dirname(os.path.abspath(__file__))
+    subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "2000",
+         "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "export",
+         "--format", "csv", "--log", str(log), "--out", str(out_csv)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "exported 1 tasks" in out.stdout
+    rows = list(csv.DictReader(out_csv.open(encoding="utf-8")))
+    assert len(rows) == 1
+    assert rows[0]["task"] == "fix the typo in the README"
+    assert rows[0]["model"] == "cheap-model"
 
 
 def test_missing_config_falls_back_to_defaults(tmp_path):
