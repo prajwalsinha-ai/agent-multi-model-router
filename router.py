@@ -182,18 +182,54 @@ def read_log(log_path):
     return records
 
 
+def iso_week(timestamp):
+    """Return the ISO week label 'YYYY-Www' for an ISO-8601 timestamp.
+
+    Records without a parseable timestamp land in the 'unknown' week so
+    they are still counted instead of silently dropped.
+    """
+    try:
+        dt = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError):
+        return "unknown"
+    iso = dt.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
 def summarise(records):
     total = len(records)
     by_model = {}
+    by_week = {}
     spent = 0.0
     saved = 0.0
     for r in records:
         by_model[r["model"]] = by_model.get(r["model"], 0) + 1
         spent += r.get("estimated_cost_usd", 0.0)
         saved += r.get("saved_vs_strong_usd", 0.0)
+        week = by_week.setdefault(
+            iso_week(r.get("timestamp", "")),
+            {
+                "tasks": 0,
+                "by_model": {},
+                "estimated_spent_usd": 0.0,
+                "estimated_saved_vs_all_strong_usd": 0.0,
+            },
+        )
+        week["tasks"] += 1
+        week["by_model"][r["model"]] = week["by_model"].get(r["model"], 0) + 1
+        week["estimated_spent_usd"] += r.get("estimated_cost_usd", 0.0)
+        week["estimated_saved_vs_all_strong_usd"] += r.get(
+            "saved_vs_strong_usd", 0.0
+        )
+    for week in by_week.values():
+        week["estimated_spent_usd"] = round(week["estimated_spent_usd"], 4)
+        week["estimated_saved_vs_all_strong_usd"] = round(
+            week["estimated_saved_vs_all_strong_usd"], 4
+        )
     return {
         "tasks": total,
         "by_model": by_model,
+        "by_week": by_week,
         "estimated_spent_usd": round(spent, 4),
         "estimated_saved_vs_all_strong_usd": round(saved, 4),
     }
@@ -229,6 +265,17 @@ def cmd_stats(args):
         "estimated saved vs always using the strong model: "
         f"${summary['estimated_saved_vs_all_strong_usd']:.4f}"
     )
+    if summary["by_week"]:
+        print("weekly breakdown:")
+        for week in sorted(summary["by_week"]):
+            entry = summary["by_week"][week]
+            print(
+                f"  {week}: {entry['tasks']} tasks, "
+                f"spent ${entry['estimated_spent_usd']:.4f}, "
+                f"saved ${entry['estimated_saved_vs_all_strong_usd']:.4f}"
+            )
+            for model, count in entry["by_model"].items():
+                print(f"    {model}: {count}")
     return 0
 
 
