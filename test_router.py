@@ -174,6 +174,83 @@ def test_stats_counts_savings(tmp_path, config):
     assert summary["estimated_saved_vs_all_strong_usd"] == 8.25
 
 
+def test_weekly_summary_groups_by_iso_week():
+    # 2026-12-07 is a Monday in ISO week 50; 2026-11-30 is the Monday
+    # of week 49. Two tasks in week 50, one in week 49.
+    records = [
+        {
+            "timestamp": "2026-12-07T10:00:00+00:00",
+            "model": "cheap-model",
+            "estimated_cost_usd": 0.75,
+            "saved_vs_strong_usd": 8.25,
+        },
+        {
+            "timestamp": "2026-12-08T11:00:00+00:00",
+            "model": "strong-model",
+            "estimated_cost_usd": 9.0,
+            "saved_vs_strong_usd": 0.0,
+        },
+        {
+            "timestamp": "2026-11-30T09:00:00+00:00",
+            "model": "cheap-model",
+            "estimated_cost_usd": 0.75,
+            "saved_vs_strong_usd": 8.25,
+        },
+    ]
+    summary = router.summarise(records)
+    assert summary["tasks"] == 3
+    assert len(summary["by_week"]) == 2
+    week50 = summary["by_week"]["2026-W50"]
+    assert week50["tasks"] == 2
+    assert week50["by_model"] == {"cheap-model": 1, "strong-model": 1}
+    assert week50["estimated_spent_usd"] == 9.75
+    assert week50["estimated_saved_vs_all_strong_usd"] == 8.25
+    week49 = summary["by_week"]["2026-W49"]
+    assert week49["tasks"] == 1
+    assert week49["by_model"] == {"cheap-model": 1}
+    assert week49["estimated_saved_vs_all_strong_usd"] == 8.25
+
+
+def test_cli_stats_shows_weekly_breakdown(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    rows = [
+        {
+            "timestamp": "2026-12-07T10:00:00+00:00",
+            "task": "fix the typo in the README",
+            "difficulty": "easy",
+            "reasons": ["easy keyword: typo"],
+            "model": "cheap-model",
+            "model_key": "cheap",
+            "tokens": 1_000_000,
+            "estimated_cost_usd": 0.75,
+            "saved_vs_strong_usd": 8.25,
+        },
+        {
+            "timestamp": "2026-11-30T09:00:00+00:00",
+            "task": "fix the typo in the changelog",
+            "difficulty": "easy",
+            "reasons": ["easy keyword: typo"],
+            "model": "cheap-model",
+            "model_key": "cheap",
+            "tokens": 1_000_000,
+            "estimated_cost_usd": 0.75,
+            "saved_vs_strong_usd": 8.25,
+        },
+    ]
+    log.write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "stats",
+         "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "weekly breakdown:" in out.stdout
+    assert "2026-W50: 1 tasks" in out.stdout
+    assert "2026-W49: 1 tasks" in out.stdout
+
+
 def test_missing_config_falls_back_to_defaults(tmp_path):
     config = router.load_config(str(tmp_path / "nope.json"))
     assert config["models"]["cheap"]["name"] == "cheap-model"
