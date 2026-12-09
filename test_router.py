@@ -58,6 +58,49 @@ def test_plain_task_uses_default(config):
     assert router.pick_model(difficulty, config) == "cheap"
 
 
+def test_medium_keyword_stays_on_default(config):
+    difficulty, reasons = router.score_task(
+        "review the user guide for accuracy", config
+    )
+    assert difficulty == "medium"
+    assert router.pick_model(difficulty, config) == "cheap"
+    assert any("medium keyword: review" in r for r in reasons)
+
+
+def test_medium_keyword_not_pushed_strong_by_length(config):
+    # 46 words, well over the 40-word long-task limit, but the medium
+    # keyword caps it at the default model.
+    task = "review " + " ".join(["word"] * 45)
+    difficulty, reasons = router.score_task(task, config)
+    assert difficulty == "medium"
+    assert router.pick_model(difficulty, config) == "cheap"
+    assert any("medium keyword: review" in r for r in reasons)
+    assert any("long task" in r for r in reasons)
+
+
+def test_hard_keyword_beats_medium(config):
+    difficulty, _ = router.score_task(
+        "review the security fix before release", config
+    )
+    assert difficulty == "hard"
+    assert router.pick_model(difficulty, config) == "strong"
+
+
+def test_cli_medium_keyword(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "review the user guide for accuracy", "--tokens", "2000",
+         "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "medium (medium keyword: review)" in out.stdout
+    assert "cheap-model" in out.stdout
+    saved = router.read_log(str(log))
+    assert saved[0]["difficulty"] == "medium"
+
+
 def test_cost_maths(config):
     # 1,000,000 tokens, half in / half out, strong model: 0.5*3 + 0.5*15 = 9.0
     assert router.estimate_cost("strong", 1_000_000, config) == 9.0
