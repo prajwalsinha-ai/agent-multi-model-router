@@ -654,6 +654,110 @@ def test_cli_stats_shows_token_cap(tmp_path):
     assert "per-request token cap: 100000 tokens" in out.stdout
 
 
+def test_read_task_file_skips_blanks_and_comments(tmp_path):
+    tasks_file = tmp_path / "tasks.txt"
+    tasks_file.write_text(
+        "# sprint backlog\n"
+        "\n"
+        "fix the typo in the README\n"
+        "   \n"
+        "# refactor later\n"
+        "review the user guide\n",
+        encoding="utf-8",
+    )
+    assert router.read_task_file(str(tasks_file)) == [
+        "fix the typo in the README",
+        "review the user guide",
+    ]
+
+
+def test_read_task_file_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        router.read_task_file(str(tmp_path / "nope.txt"))
+
+
+def test_route_batch_routes_each_line(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    tasks = [
+        "fix the typo in the README",
+        "review the user guide for accuracy",
+        "refactor the auth module",
+    ]
+    result = router.route_batch(tasks, 2000, config, str(log))
+    assert result["failed"] == []
+    assert [r["model_key"] for r in result["routed"]] == [
+        "cheap", "medium", "strong",
+    ]
+    assert len(router.read_log(str(log))) == 3
+
+
+def test_route_batch_dry_run_writes_nothing(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README", "refactor the auth module"],
+        2000, config, str(log), dry_run=True,
+    )
+    assert len(result["routed"]) == 2
+    assert result["failed"] == []
+    assert not log.exists()
+
+
+def test_route_batch_continues_past_refused_task(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["monthly_budget_usd"] = 0.75
+    # A cheap 1M-token task costs exactly 0.75 and fits the cap; the
+    # second task would push spend past it and is refused.
+    result = router.route_batch(
+        ["fix the typo in the README", "fix the typo in the changelog"],
+        1_000_000, config, str(log),
+    )
+    assert len(result["routed"]) == 1
+    assert len(result["failed"]) == 1
+    assert "monthly budget exceeded" in result["failed"][0][1]
+    # The refused task was never logged.
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_cli_route_batch(tmp_path):
+    log = tmp_path / "log.jsonl"
+    tasks_file = tmp_path / "tasks.txt"
+    tasks_file.write_text(
+        "fix the typo in the README\n"
+        "# skip this\n"
+        "\n"
+        "refactor the auth module\n",
+        encoding="utf-8",
+    )
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route-batch",
+         "--file", str(tasks_file), "--tokens", "2000",
+         "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "fix the typo in the README -> cheap-model (easy)" in out.stdout
+    assert "refactor the auth module -> strong-model (hard)" in out.stdout
+    assert "routed: 2 tasks" in out.stdout
+    assert "logged to" in out.stdout
+    saved = router.read_log(str(log))
+    assert len(saved) == 2
+
+
+def test_cli_route_batch_missing_file(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route-batch",
+         "--file", str(tmp_path / "nope.txt"), "--log", str(log)],
+        capture_output=True, text=True, cwd=here,
+    )
+    assert out.returncode != 0
+    assert "task file not found" in out.stderr
+    assert "Traceback" not in out.stderr
+    assert not log.exists()
+
+
 def test_missing_config_falls_back_to_defaults(tmp_path):
     config = router.load_config(str(tmp_path / "nope.json"))
     assert config["models"]["cheap"]["name"] == "cheap-model"
