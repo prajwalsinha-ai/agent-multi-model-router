@@ -28,10 +28,12 @@ DEFAULT_LOG = "router-log.jsonl"
 
 # Difficulty signals. A task is "hard" if it matches a hard keyword or is
 # long; "easy" if it matches an easy keyword and is short. A task matching
-# a medium keyword is "medium" and stays on the default model, even when
-# it is long: the keyword is an explicit statement that the work is
-# ordinary, so length alone must not push it to the strong model.
-# Anything with no signal is "medium" and goes to the default model.
+# a medium keyword is "medium" and goes to the mid-priced model when one
+# is configured (otherwise the default model), even when it is long: the
+# keyword is an explicit statement that the work is ordinary, so length
+# alone must not push it to the strong model.
+# Anything with no signal is "medium" and goes to the medium model when
+# configured, else the default model.
 HARD_KEYWORDS = [
     "refactor", "architect", "design", "debug", "race condition",
     "security", "performance", "migrate", "redesign", "optimise",
@@ -67,6 +69,11 @@ def default_config():
                 "price_per_1m_input_usd": 0.25,
                 "price_per_1m_output_usd": 1.25,
             },
+            "medium": {
+                "name": "medium-model",
+                "price_per_1m_input_usd": 1.00,
+                "price_per_1m_output_usd": 5.00,
+            },
             "strong": {
                 "name": "strong-model",
                 "price_per_1m_input_usd": 3.00,
@@ -85,7 +92,9 @@ def validate_config(config):
     models = config.get("models", {})
     if "cheap" not in models or "strong" not in models:
         raise ValueError("config must define 'cheap' and 'strong' models")
-    for key in ("cheap", "strong"):
+    for key in ("cheap", "medium", "strong"):
+        if key not in models:
+            continue
         model = models[key]
         for field in ("name", "price_per_1m_input_usd", "price_per_1m_output_usd"):
             if field not in model:
@@ -133,6 +142,11 @@ def pick_model(difficulty, config):
         return "strong"
     if difficulty == "easy":
         return "cheap"
+    # Medium tasks go to the mid-priced tier when one is configured.
+    # Configs without a medium model keep the old behaviour and use
+    # the default model.
+    if "medium" in config.get("models", {}):
+        return "medium"
     return config.get("default_model", "cheap")
 
 
@@ -154,12 +168,16 @@ def estimate_cost(model, tokens, config):
 def route(task, tokens, config, log_path, override=None, dry_run=False):
     """Route one task and log the decision.
 
-    override: None, or "cheap"/"strong" to force that model regardless of
-    the scored difficulty. An override is flagged in the log record.
+    override: None, or "cheap"/"medium"/"strong" to force that model
+    regardless of the scored difficulty. An override is flagged in the
+    log record. Overriding to "medium" needs a medium model in the
+    config, otherwise it raises ValueError.
     dry_run: when True, return the decision without writing to the log.
     """
-    if override is not None and override not in ("cheap", "strong"):
-        raise ValueError("override must be 'cheap' or 'strong'")
+    if override is not None and override not in ("cheap", "medium", "strong"):
+        raise ValueError("override must be 'cheap', 'medium' or 'strong'")
+    if override == "medium" and "medium" not in config.get("models", {}):
+        raise ValueError("config has no 'medium' model to override to")
     difficulty, reasons = score_task(task, config)
     if override is not None:
         model_key = override
@@ -369,7 +387,7 @@ def main(argv=None):
     p_route.add_argument("--task", required=True, help="The task in plain words")
     p_route.add_argument("--tokens", type=int, default=0,
                          help="Expected tokens (0 = unknown)")
-    p_route.add_argument("--override", choices=["cheap", "strong"],
+    p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
     p_route.add_argument("--dry-run", action="store_true",
