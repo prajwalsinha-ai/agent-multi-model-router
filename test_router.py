@@ -417,6 +417,163 @@ def test_cli_export_csv(tmp_path):
     assert rows[0]["model"] == "cheap-model"
 
 
+def test_default_config_has_no_budget_cap(config):
+    # No cap unless the user sets one: existing behaviour is unchanged.
+    assert config["monthly_budget_usd"] is None
+
+
+def test_bad_budget_rejected():
+    config = router.default_config()
+    config["monthly_budget_usd"] = -5
+    with pytest.raises(ValueError):
+        router.validate_config(config)
+
+
+def test_month_spent_counts_current_month_only():
+    from datetime import timedelta
+
+    now = router.datetime.now(router.timezone.utc)
+    this_month = now.strftime("%Y-%m-15T10:00:00+00:00")
+    last_month = (
+        (now.replace(day=1) - timedelta(days=1))
+        .strftime("%Y-%m-15T10:00:00+00:00")
+    )
+    records = [
+        {"timestamp": this_month, "estimated_cost_usd": 0.75},
+        {"timestamp": this_month, "estimated_cost_usd": 0.25},
+        {"timestamp": last_month, "estimated_cost_usd": 9.0},
+        {"timestamp": "not-a-date", "estimated_cost_usd": 5.0},
+    ]
+    assert router.month_spent(records, now) == 1.0
+
+
+def test_route_refused_when_task_would_pass_budget(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["monthly_budget_usd"] = 1.0
+    # One cheap 1M-token task costs 0.75 and fits under the $1 cap.
+    router.route("fix the typo in the README", 1_000_000, config, str(log))
+    # A strong 1M-token task costs 9.0: 0.75 + 9.0 passes the cap.
+    with pytest.raises(ValueError, match="monthly budget exceeded"):
+        router.route("refactor the auth module", 1_000_000, config, str(log))
+    # The refused task was never logged.
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_route_refused_when_budget_already_spent(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["monthly_budget_usd"] = 0.5
+    now = router.datetime.now(router.timezone.utc).isoformat()
+    log.write_text(
+        json.dumps(
+            {
+                "timestamp": now,
+                "task": "fix the typo in the README",
+                "difficulty": "easy",
+                "reasons": ["easy keyword: typo"],
+                "model": "cheap-model",
+                "model_key": "cheap",
+                "tokens": 1_000_000,
+                "estimated_cost_usd": 0.75,
+                "saved_vs_strong_usd": 8.25,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="monthly budget exceeded"):
+        router.route("fix the typo in the README", 2000, config, str(log))
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_budget_warning_at_80_percent(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["monthly_budget_usd"] = 0.75
+    # A cheap 1M-token task costs exactly 0.75: 100% of the cap, so it
+    # is allowed but flagged.
+    record = router.route("fix the typo in the README", 1_000_000, config,
+                          str(log))
+    assert record["budget_warning"] == "monthly budget 100% used: $0.7500 of $0.75"
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_no_budget_warning_below_80_percent(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["monthly_budget_usd"] = 1.0
+    record = router.route("fix the typo in the README", 1_000_000, config,
+                          str(log))
+    # 0.75 of a $1 cap is 75%: under the warning line.
+    assert "budget_warning" not in record
+
+
+def test_dry_run_bypasses_budget_cap(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["monthly_budget_usd"] = 0.01
+    # A strong 1M-token task costs 9.0, far past the cap, but a dry
+    # run spends nothing, so it is still decided and never logged.
+    record = router.route("refactor the auth module", 1_000_000, config,
+                          str(log), dry_run=True)
+    assert record["model_key"] == "strong"
+    assert not log.exists()
+
+
+def test_cli_route_refused_over_budget(tmp_path):
+    log = tmp_path / "log.jsonl"
+    cfg = tmp_path / "router.json"
+    config = router.default_config()
+    config["monthly_budget_usd"] = 0.5
+    cfg.write_text(json.dumps(config), encoding="utf-8")
+    now = router.datetime.now(router.timezone.utc).isoformat()
+    log.write_text(
+        json.dumps(
+            {
+                "timestamp": now,
+                "task": "fix the typo in the README",
+                "difficulty": "easy",
+                "reasons": ["easy keyword: typo"],
+                "model": "cheap-model",
+                "model_key": "cheap",
+                "tokens": 1_000_000,
+                "estimated_cost_usd": 0.75,
+                "saved_vs_strong_usd": 8.25,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "2000",
+         "--config", str(cfg), "--log", str(log)],
+        capture_output=True, text=True, cwd=here,
+    )
+    assert out.returncode != 0
+    assert "monthly budget exceeded" in out.stderr
+    assert "Traceback" not in out.stderr
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_cli_stats_shows_monthly_budget(tmp_path):
+    log = tmp_path / "log.jsonl"
+    cfg = tmp_path / "router.json"
+    config = router.default_config()
+    config["monthly_budget_usd"] = 10.0
+    cfg.write_text(json.dumps(config), encoding="utf-8")
+    router.route("fix the typo in the README", 1_000_000, config, str(log))
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "stats",
+         "--config", str(cfg), "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "monthly budget: $0.7500 of $10.00 (8% used)" in out.stdout
+
+
 def test_missing_config_falls_back_to_defaults(tmp_path):
     config = router.load_config(str(tmp_path / "nope.json"))
     assert config["models"]["cheap"]["name"] == "cheap-model"
