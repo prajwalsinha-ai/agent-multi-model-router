@@ -117,6 +117,18 @@ Set `monthly_budget_usd` in `router.json` and the router stops spending once the
 
 A real `route` is refused with a clean error when this month's estimated spend plus the new task's cost would pass the cap, and nothing is logged. At 80% of the cap the route still goes through but prints a warning. Dry runs never spend, so the cap does not apply to them, and `stats` shows the month's spend against the cap. Leave the value out (or `null`) for no cap: that is the default.
 
+## Per-request token cap
+
+Set `max_tokens_per_request` in `router.json` and the router refuses any single request bigger than that, before it is routed or logged:
+
+```json
+{
+  "max_tokens_per_request": 100000
+}
+```
+
+A real `route` over the cap is refused with a clean error and exit 1, and nothing is logged. A request exactly at the cap is allowed, and a request with an unknown token count (`--tokens` left out, so 0) is never refused. Dry runs are planning only, so the cap does not apply to them, and `stats` shows the cap. Leave the value out (or `null`) for no cap: that is the default.
+
 ## The log
 
 Every `route` call appends one JSON line to `router-log.jsonl`:
@@ -133,7 +145,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-44 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the monthly budget cap and its warning, log round-trip, stats and savings, config validation, and the CLI end to end.
+51 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the monthly budget cap and its warning, the per-request token cap, log round-trip, stats and savings, config validation, and the CLI end to end.
 
 ## Limits
 
