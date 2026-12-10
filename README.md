@@ -68,10 +68,10 @@ python3 router.py models
 ## How routing works
 
 1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
-2. **Medium keywords** (update, review, check, investigate, document, explain...) keep a task on the default model, even when it is long: the keyword says the work is ordinary, so length alone cannot push it to the strong model.
+2. **Medium keywords** (update, review, check, investigate, document, explain...) send a task to the medium model, even when it is long: the keyword says the work is ordinary, so length alone cannot push it to the strong model. If your config has no medium model, medium tasks use the default model instead.
 3. **Long tasks** (40+ words by default) go to the strong model too.
 4. **Easy keywords** (typo, rename, format, comment, readme, sort...) send a task to the cheap model.
-5. Everything else goes to the **default model** (cheap, unless you change it).
+5. Everything else is **medium** and goes to the medium model when one is configured, otherwise the **default model** (cheap, unless you change it).
 
 Hard beats medium, and medium beats length. Hard beats easy when both match. Every rule is in `router.json`, so edit the keywords, the word limit, the models, and the prices to match your own setup.
 
@@ -86,6 +86,11 @@ Edit `router.json`. The prices shipped are **example values only**, set them to 
       "name": "claude-haiku-4-5",
       "price_per_1m_input_usd": 1.00,
       "price_per_1m_output_usd": 5.00
+    },
+    "medium": {
+      "name": "claude-sonnet-4-5",
+      "price_per_1m_input_usd": 3.00,
+      "price_per_1m_output_usd": 15.00
     },
     "strong": {
       "name": "claude-opus-4-5",
@@ -116,7 +121,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-28 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, long-task rule, cost maths, log round-trip, stats and savings, config validation, and the CLI end to end.
+34 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, log round-trip, stats and savings, config validation, and the CLI end to end.
 
 ## Limits
 
