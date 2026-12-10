@@ -574,6 +574,86 @@ def test_cli_stats_shows_monthly_budget(tmp_path):
     assert "monthly budget: $0.7500 of $10.00 (8% used)" in out.stdout
 
 
+def test_no_token_cap_by_default(config):
+    # No cap unless the user sets one: existing behaviour is unchanged.
+    assert config["max_tokens_per_request"] is None
+
+
+def test_bad_token_cap_rejected():
+    for bad in (0, -5, "1000", 1.5, True):
+        config = router.default_config()
+        config["max_tokens_per_request"] = bad
+        with pytest.raises(ValueError):
+            router.validate_config(config)
+
+
+def test_route_refused_when_tokens_over_cap(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["max_tokens_per_request"] = 1000
+    with pytest.raises(ValueError, match="token cap exceeded"):
+        router.route("fix the typo in the README", 1001, config, str(log))
+    # The refused task was never logged.
+    assert not log.exists()
+
+
+def test_route_allowed_exactly_at_cap(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["max_tokens_per_request"] = 2000
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log))
+    assert record["model_key"] == "cheap"
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_dry_run_bypasses_token_cap(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["max_tokens_per_request"] = 1000
+    # 5000 tokens is far over the cap, but a dry run is planning
+    # only, so it is still decided and never logged.
+    record = router.route("fix the typo in the README", 5000, config,
+                          str(log), dry_run=True)
+    assert record["model_key"] == "cheap"
+    assert not log.exists()
+
+
+def test_cli_route_refused_over_token_cap(tmp_path):
+    log = tmp_path / "log.jsonl"
+    cfg = tmp_path / "router.json"
+    config = router.default_config()
+    config["max_tokens_per_request"] = 1000
+    cfg.write_text(json.dumps(config), encoding="utf-8")
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "5000",
+         "--config", str(cfg), "--log", str(log)],
+        capture_output=True, text=True, cwd=here,
+    )
+    assert out.returncode != 0
+    assert "token cap exceeded" in out.stderr
+    assert "Traceback" not in out.stderr
+    assert not log.exists()
+
+
+def test_cli_stats_shows_token_cap(tmp_path):
+    log = tmp_path / "log.jsonl"
+    cfg = tmp_path / "router.json"
+    config = router.default_config()
+    config["max_tokens_per_request"] = 100000
+    cfg.write_text(json.dumps(config), encoding="utf-8")
+    router.route("fix the typo in the README", 2000, config, str(log))
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "stats",
+         "--config", str(cfg), "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "per-request token cap: 100000 tokens" in out.stdout
+
+
 def test_missing_config_falls_back_to_defaults(tmp_path):
     config = router.load_config(str(tmp_path / "nope.json"))
     assert config["models"]["cheap"]["name"] == "cheap-model"
