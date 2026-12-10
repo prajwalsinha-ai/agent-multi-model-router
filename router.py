@@ -11,6 +11,7 @@ Usage:
     python3 router.py route --task "refactor the auth module" --tokens 8000
     python3 router.py route --task "fix the typo in README" --override strong
     python3 router.py route --task "fix the typo in README" --dry-run
+    python3 router.py route-batch --file tasks.txt [--tokens 2000]
     python3 router.py stats [--config router.json] [--log router-log.jsonl]
     python3 router.py export --format csv [--log router-log.jsonl] [--out log.csv]
     python3 router.py models [--config router.json]
@@ -281,6 +282,41 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     return record
 
 
+def read_task_file(path):
+    """Read batch tasks: one task per line. Blank lines and lines
+    starting with '#' are skipped."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"task file not found: {path}")
+    tasks = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            tasks.append(line)
+    return tasks
+
+
+def route_batch(tasks, tokens, config, log_path, dry_run=False):
+    """Route every task in the list and return a summary.
+
+    Each task is routed through route(), so the budget and token caps
+    apply per task. A task refused by a cap is recorded as failed and
+    the batch continues with the rest; refused tasks are never logged.
+    Returns {"routed": [records], "failed": [(task, error), ...]}.
+    """
+    routed = []
+    failed = []
+    for task in tasks:
+        try:
+            record = route(task, tokens, config, log_path, dry_run=dry_run)
+        except ValueError as exc:
+            failed.append((task, str(exc)))
+            continue
+        routed.append(record)
+    return {"routed": routed, "failed": failed}
+
+
 def read_log(log_path):
     records = []
     if not os.path.exists(log_path):
@@ -372,6 +408,47 @@ def cmd_route(args):
     else:
         print(f"logged to {args.log}")
     return 0
+
+
+def cmd_route_batch(args):
+    config = load_config(args.config)
+    try:
+        tasks = read_task_file(args.file)
+    except FileNotFoundError as exc:
+        # Missing file: a clean error on stderr and a non-zero exit,
+        # not a traceback.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not tasks:
+        print(f"no tasks found in {args.file}")
+        return 1
+    result = route_batch(tasks, args.tokens, config, args.log,
+                         dry_run=args.dry_run)
+    for record in result["routed"]:
+        print(
+            f"{record['task']} -> {record['model']} "
+            f"({record['difficulty']})"
+        )
+    for task, error in result["failed"]:
+        print(f"{task} -> error: {error}", file=sys.stderr)
+    summary = summarise(result["routed"])
+    print(f"routed: {summary['tasks']} tasks")
+    for model, count in summary["by_model"].items():
+        print(f"  {model}: {count}")
+    print(f"estimated spent: ${summary['estimated_spent_usd']:.4f}")
+    print(
+        "estimated saved vs always-strong: "
+        f"${summary['estimated_saved_vs_all_strong_usd']:.4f}"
+    )
+    if result["failed"]:
+        print(f"failed: {len(result['failed'])} tasks")
+    if args.dry_run:
+        print("dry run: decisions not logged")
+    elif result["routed"]:
+        print(f"logged to {args.log}")
+    # A refused task (budget or token cap) fails the batch even
+    # though the other tasks were routed.
+    return 1 if result["failed"] else 0
 
 
 def cmd_stats(args):
@@ -486,6 +563,22 @@ def main(argv=None):
     p_route.add_argument("--config", default=DEFAULT_CONFIG)
     p_route.add_argument("--log", default=DEFAULT_LOG)
     p_route.set_defaults(func=cmd_route)
+
+    p_batch = sub.add_parser(
+        "route-batch", help="Route a list of tasks from a file"
+    )
+    p_batch.add_argument(
+        "--file", required=True,
+        help="One task per line; blank lines and lines starting "
+             "with '#' are skipped",
+    )
+    p_batch.add_argument("--tokens", type=int, default=0,
+                         help="Expected tokens per task (0 = unknown)")
+    p_batch.add_argument("--dry-run", action="store_true",
+                         help="Print the routing decisions without logging them")
+    p_batch.add_argument("--config", default=DEFAULT_CONFIG)
+    p_batch.add_argument("--log", default=DEFAULT_LOG)
+    p_batch.set_defaults(func=cmd_route_batch)
 
     p_stats = sub.add_parser("stats", help="Show routing totals and savings")
     p_stats.add_argument("--config", default=DEFAULT_CONFIG)
