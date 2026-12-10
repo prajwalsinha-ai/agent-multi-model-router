@@ -105,6 +105,18 @@ Edit `router.json`. The prices shipped are **example values only**, set them to 
 
 Cost estimates assume half the tokens are input and half are output. They are a planning aid, not a bill. Run `stats` weekly and compare with your real provider bill.
 
+## Monthly budget
+
+Set `monthly_budget_usd` in `router.json` and the router stops spending once the cap is reached:
+
+```json
+{
+  "monthly_budget_usd": 10.0
+}
+```
+
+A real `route` is refused with a clean error when this month's estimated spend plus the new task's cost would pass the cap, and nothing is logged. At 80% of the cap the route still goes through but prints a warning. Dry runs never spend, so the cap does not apply to them, and `stats` shows the month's spend against the cap. Leave the value out (or `null`) for no cap: that is the default.
+
 ## The log
 
 Every `route` call appends one JSON line to `router-log.jsonl`:
@@ -121,7 +133,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-34 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, log round-trip, stats and savings, config validation, and the CLI end to end.
+44 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the monthly budget cap and its warning, log round-trip, stats and savings, config validation, and the CLI end to end.
 
 ## Limits
 
