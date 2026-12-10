@@ -52,28 +52,28 @@ def test_long_task_goes_strong(config):
     assert difficulty == "hard"
 
 
-def test_plain_task_uses_default(config):
+def test_plain_task_uses_medium_model(config):
     difficulty, _ = router.score_task("add a new endpoint for user profiles", config)
     assert difficulty == "medium"
-    assert router.pick_model(difficulty, config) == "cheap"
+    assert router.pick_model(difficulty, config) == "medium"
 
 
-def test_medium_keyword_stays_on_default(config):
+def test_medium_keyword_goes_medium(config):
     difficulty, reasons = router.score_task(
         "review the user guide for accuracy", config
     )
     assert difficulty == "medium"
-    assert router.pick_model(difficulty, config) == "cheap"
+    assert router.pick_model(difficulty, config) == "medium"
     assert any("medium keyword: review" in r for r in reasons)
 
 
 def test_medium_keyword_not_pushed_strong_by_length(config):
     # 46 words, well over the 40-word long-task limit, but the medium
-    # keyword caps it at the default model.
+    # keyword caps it at the medium model, never the strong one.
     task = "review " + " ".join(["word"] * 45)
     difficulty, reasons = router.score_task(task, config)
     assert difficulty == "medium"
-    assert router.pick_model(difficulty, config) == "cheap"
+    assert router.pick_model(difficulty, config) == "medium"
     assert any("medium keyword: review" in r for r in reasons)
     assert any("long task" in r for r in reasons)
 
@@ -96,9 +96,76 @@ def test_cli_medium_keyword(tmp_path):
         capture_output=True, text=True, cwd=here, check=True,
     )
     assert "medium (medium keyword: review)" in out.stdout
-    assert "cheap-model" in out.stdout
+    assert "medium-model" in out.stdout
     saved = router.read_log(str(log))
     assert saved[0]["difficulty"] == "medium"
+
+
+def test_default_config_has_medium_model(config):
+    medium = config["models"]["medium"]
+    assert medium["name"] == "medium-model"
+    # Mid-priced: dearer than cheap, cheaper than strong, both ways.
+    assert (
+        config["models"]["cheap"]["price_per_1m_input_usd"]
+        < medium["price_per_1m_input_usd"]
+        < config["models"]["strong"]["price_per_1m_input_usd"]
+    )
+    assert (
+        config["models"]["cheap"]["price_per_1m_output_usd"]
+        < medium["price_per_1m_output_usd"]
+        < config["models"]["strong"]["price_per_1m_output_usd"]
+    )
+
+
+def test_medium_cost_maths(config):
+    # 1,000,000 tokens, half in / half out, medium model: 0.5*1 + 0.5*5 = 3.0
+    assert router.estimate_cost("medium", 1_000_000, config) == 3.0
+
+
+def test_medium_falls_back_to_default_without_medium_model(config):
+    # A config with no medium model keeps the old behaviour: medium
+    # tasks use the default model.
+    config = dict(config)
+    config["models"] = {
+        k: v for k, v in config["models"].items() if k != "medium"
+    }
+    difficulty, _ = router.score_task("review the user guide", config)
+    assert difficulty == "medium"
+    assert router.pick_model(difficulty, config) == "cheap"
+
+
+def test_override_medium_for_easy_task(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), override="medium")
+    assert record["difficulty"] == "easy"
+    assert record["model_key"] == "medium"
+    assert record["override"] is True
+
+
+def test_override_medium_rejected_without_medium_model(tmp_path, config):
+    config = dict(config)
+    config["models"] = {
+        k: v for k, v in config["models"].items() if k != "medium"
+    }
+    with pytest.raises(ValueError):
+        router.route("fix the typo in the README", 2000, config,
+                     str(tmp_path / "log.jsonl"), override="medium")
+
+
+def test_cli_override_medium(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "2000",
+         "--override", "medium", "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "medium-model" in out.stdout
+    assert "overridden" in out.stdout
+    saved = router.read_log(str(log))
+    assert saved[0]["model_key"] == "medium"
 
 
 def test_cost_maths(config):
@@ -151,7 +218,7 @@ def test_no_override_is_not_flagged(tmp_path, config):
 def test_bad_override_rejected(tmp_path, config):
     with pytest.raises(ValueError):
         router.route("fix the typo in the README", 2000, config,
-                     str(tmp_path / "log.jsonl"), override="medium")
+                     str(tmp_path / "log.jsonl"), override="huge")
 
 
 def test_cli_override(tmp_path):
