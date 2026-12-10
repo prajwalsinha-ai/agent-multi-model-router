@@ -88,6 +88,10 @@ def default_config():
         # No cap by default: set a number (USD) to stop routing once
         # this month's estimated spend would pass it.
         "monthly_budget_usd": None,
+        # No cap by default: set a whole number of tokens to refuse
+        # any single request bigger than that. 0 means "unknown", so
+        # an uncounted request is never refused by the cap.
+        "max_tokens_per_request": None,
     }
 
 
@@ -109,6 +113,13 @@ def validate_config(config):
         not isinstance(budget, (int, float)) or budget <= 0
     ):
         raise ValueError("monthly_budget_usd must be a positive number")
+    cap = config.get("max_tokens_per_request")
+    if cap is not None and (
+        isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0
+    ):
+        raise ValueError(
+            "max_tokens_per_request must be a positive whole number"
+        )
 
 
 def score_task(task, config):
@@ -204,11 +215,22 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     plus the new task's cost would pass the cap, and the record carries
     a budget_warning once 80% of the cap is used. Dry runs never spend,
     so the cap does not apply to them.
+    max_tokens_per_request: when set in the config, a real (non-dry-run)
+    route is refused with ValueError when the token count is over the
+    cap; a request exactly at the cap is allowed, and a token count of
+    0 (unknown) is never refused. Dry runs are planning only, so the
+    cap does not apply to them either.
     """
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
     if override == "medium" and "medium" not in config.get("models", {}):
         raise ValueError("config has no 'medium' model to override to")
+    cap = config.get("max_tokens_per_request")
+    if cap and not dry_run and tokens and tokens > cap:
+        raise ValueError(
+            f"token cap exceeded: {tokens} tokens exceeds the "
+            f"per-request cap of {cap} tokens"
+        )
     difficulty, reasons = score_task(task, config)
     if override is not None:
         model_key = override
@@ -330,8 +352,9 @@ def cmd_route(args):
         record = route(args.task, args.tokens, config, args.log,
                        override=args.override, dry_run=args.dry_run)
     except ValueError as exc:
-        # Bad override or a blown monthly budget: a clean error on
-        # stderr and a non-zero exit, not a traceback.
+        # Bad override, a blown monthly budget or a token count over
+        # the per-request cap: a clean error on stderr and a non-zero
+        # exit, not a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"task: {record['task']}")
@@ -370,6 +393,9 @@ def cmd_stats(args):
             f"monthly budget: ${spent_month:.4f} of ${budget:.2f} "
             f"({100 * spent_month / budget:.0f}% used)"
         )
+    cap = config.get("max_tokens_per_request")
+    if cap:
+        print(f"per-request token cap: {cap} tokens")
     if summary["by_week"]:
         print("weekly breakdown:")
         for week in sorted(summary["by_week"]):
