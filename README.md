@@ -65,6 +65,35 @@ List your models and prices:
 python3 router.py models
 ```
 
+Route a whole list at once, one task per line in a file:
+
+```bash
+cat tasks.txt
+```
+
+```text
+# sprint backlog
+fix the typo in the README
+refactor the auth module to fix the race condition
+```
+
+```bash
+python3 router.py route-batch --file tasks.txt --tokens 2000
+```
+
+```text
+fix the typo in the README -> cheap-model (easy)
+refactor the auth module to fix the race condition -> strong-model (hard)
+routed: 2 tasks
+  cheap-model: 1
+  strong-model: 1
+estimated spent: $0.0180
+estimated saved vs always-strong: $0.0165
+logged to router-log.jsonl
+```
+
+Blank lines and lines starting with `#` are skipped. `--tokens` applies to every task in the file, and `--dry-run` prints the decisions without logging them. A task refused by the monthly budget or the per-request token cap is reported as an error and the batch carries on with the rest; the batch exits 1 if any task failed.
+
 ## How routing works
 
 1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
@@ -145,7 +174,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-51 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the monthly budget cap and its warning, the per-request token cap, log round-trip, stats and savings, config validation, and the CLI end to end.
+58 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, config validation, and the CLI end to end.
 
 ## Limits
 
