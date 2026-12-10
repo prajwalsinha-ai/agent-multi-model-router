@@ -11,7 +11,7 @@ Usage:
     python3 router.py route --task "refactor the auth module" --tokens 8000
     python3 router.py route --task "fix the typo in README" --override strong
     python3 router.py route --task "fix the typo in README" --dry-run
-    python3 router.py stats [--log router-log.jsonl]
+    python3 router.py stats [--config router.json] [--log router-log.jsonl]
     python3 router.py export --format csv [--log router-log.jsonl] [--out log.csv]
     python3 router.py models [--config router.json]
 """
@@ -85,6 +85,9 @@ def default_config():
         "hard_keywords": HARD_KEYWORDS,
         "easy_keywords": EASY_KEYWORDS,
         "medium_keywords": MEDIUM_KEYWORDS,
+        # No cap by default: set a number (USD) to stop routing once
+        # this month's estimated spend would pass it.
+        "monthly_budget_usd": None,
     }
 
 
@@ -101,6 +104,11 @@ def validate_config(config):
                 raise ValueError(f"model '{key}' is missing '{field}'")
     if config.get("default_model", "cheap") not in models:
         raise ValueError("default_model must be one of the configured models")
+    budget = config.get("monthly_budget_usd")
+    if budget is not None and (
+        not isinstance(budget, (int, float)) or budget <= 0
+    ):
+        raise ValueError("monthly_budget_usd must be a positive number")
 
 
 def score_task(task, config):
@@ -165,6 +173,24 @@ def estimate_cost(model, tokens, config):
     )
 
 
+def month_spent(records, now=None):
+    """Estimated spend in the current UTC month, from log records.
+
+    Records without a parseable timestamp are ignored: they cannot be
+    placed in a month, so they must not block routing.
+    """
+    now = now or datetime.now(timezone.utc)
+    spent = 0.0
+    for r in records:
+        try:
+            dt = datetime.fromisoformat(r.get("timestamp", ""))
+        except (TypeError, ValueError):
+            continue
+        if dt.year == now.year and dt.month == now.month:
+            spent += r.get("estimated_cost_usd", 0.0)
+    return round(spent, 6)
+
+
 def route(task, tokens, config, log_path, override=None, dry_run=False):
     """Route one task and log the decision.
 
@@ -173,6 +199,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     log record. Overriding to "medium" needs a medium model in the
     config, otherwise it raises ValueError.
     dry_run: when True, return the decision without writing to the log.
+    monthly_budget_usd: when set in the config, a real (non-dry-run)
+    route is refused with ValueError once this month's estimated spend
+    plus the new task's cost would pass the cap, and the record carries
+    a budget_warning once 80% of the cap is used. Dry runs never spend,
+    so the cap does not apply to them.
     """
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -189,6 +220,22 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     strong_cost = estimate_cost("strong", tokens, config)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
+    budget = config.get("monthly_budget_usd")
+    budget_warning = None
+    if budget and not dry_run:
+        spent = month_spent(read_log(log_path))
+        if spent + cost > budget:
+            raise ValueError(
+                f"monthly budget exceeded: ${spent:.4f} spent of "
+                f"${budget:.2f} monthly budget; this task would cost "
+                f"${cost:.4f}"
+            )
+        if spent + cost >= 0.8 * budget:
+            budget_warning = (
+                f"monthly budget {100 * (spent + cost) / budget:.0f}% used: "
+                f"${spent + cost:.4f} of ${budget:.2f}"
+            )
+
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "task": task,
@@ -202,6 +249,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     }
     if override is not None:
         record["override"] = True
+    if budget_warning:
+        record["budget_warning"] = budget_warning
     if dry_run:
         record["dry_run"] = True
     else:
@@ -277,13 +326,21 @@ def summarise(records):
 
 def cmd_route(args):
     config = load_config(args.config)
-    record = route(args.task, args.tokens, config, args.log,
-                   override=args.override, dry_run=args.dry_run)
+    try:
+        record = route(args.task, args.tokens, config, args.log,
+                       override=args.override, dry_run=args.dry_run)
+    except ValueError as exc:
+        # Bad override or a blown monthly budget: a clean error on
+        # stderr and a non-zero exit, not a traceback.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     print(f"task: {record['task']}")
     print(f"difficulty: {record['difficulty']} ({'; '.join(record['reasons'])})")
     print(f"model: {record['model']}")
     if record.get("override"):
         print(f"overridden: routing decision forced to {record['model']}")
+    if record.get("budget_warning"):
+        print(f"warning: {record['budget_warning']}")
     if args.tokens:
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
@@ -295,6 +352,7 @@ def cmd_route(args):
 
 
 def cmd_stats(args):
+    config = load_config(args.config)
     records = read_log(args.log)
     summary = summarise(records)
     print(f"tasks routed: {summary['tasks']}")
@@ -305,6 +363,13 @@ def cmd_stats(args):
         "estimated saved vs always using the strong model: "
         f"${summary['estimated_saved_vs_all_strong_usd']:.4f}"
     )
+    budget = config.get("monthly_budget_usd")
+    if budget:
+        spent_month = month_spent(records)
+        print(
+            f"monthly budget: ${spent_month:.4f} of ${budget:.2f} "
+            f"({100 * spent_month / budget:.0f}% used)"
+        )
     if summary["by_week"]:
         print("weekly breakdown:")
         for week in sorted(summary["by_week"]):
@@ -397,6 +462,7 @@ def main(argv=None):
     p_route.set_defaults(func=cmd_route)
 
     p_stats = sub.add_parser("stats", help="Show routing totals and savings")
+    p_stats.add_argument("--config", default=DEFAULT_CONFIG)
     p_stats.add_argument("--log", default=DEFAULT_LOG)
     p_stats.set_defaults(func=cmd_stats)
 
