@@ -14,7 +14,8 @@ Usage:
     python3 router.py route --task "summarise the 80k-token report" \
         --input-tokens 80000 --output-tokens 4000
     python3 router.py route-batch --file tasks.txt [--tokens 2000]
-    python3 router.py stats [--config router.json] [--log router-log.jsonl]
+    python3 router.py route --task "fix the typo in README" --json
+    python3 router.py stats [--config router.json] [--log router-log.jsonl] [--json]
     python3 router.py export --format csv [--log router-log.jsonl] [--out log.csv]
     python3 router.py models [--config router.json]
 """
@@ -457,6 +458,11 @@ def cmd_route(args):
         # a clean error on stderr and a non-zero exit, not a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    if args.json:
+        # Machine-readable decision for scripts and other agents:
+        # the log record itself, plus whether it was written.
+        print(json.dumps({**record, "logged": not args.dry_run}))
+        return 0
     print(f"task: {record['task']}")
     print(f"difficulty: {record['difficulty']} ({'; '.join(record['reasons'])})")
     print(f"model: {record['model']}")
@@ -532,6 +538,17 @@ def cmd_stats(args):
     config = load_config(args.config)
     records = read_log(args.log)
     summary = summarise(records)
+    if args.json:
+        payload = dict(summary)
+        budget = config.get("monthly_budget_usd")
+        if budget:
+            payload["monthly_budget_usd"] = budget
+            payload["monthly_spent_usd"] = round(month_spent(records), 4)
+        cap = config.get("max_tokens_per_request")
+        if cap:
+            payload["max_tokens_per_request"] = cap
+        print(json.dumps(payload))
+        return 0
     print(f"tasks routed: {summary['tasks']}")
     for model, count in summary["by_model"].items():
         print(f"  {model}: {count}")
@@ -650,6 +667,8 @@ def main(argv=None):
                          help="Force this model, ignoring the scored difficulty")
     p_route.add_argument("--dry-run", action="store_true",
                          help="Print the routing decision without logging it")
+    p_route.add_argument("--json", action="store_true",
+                         help="Print the decision as one JSON object")
     p_route.add_argument("--config", default=DEFAULT_CONFIG)
     p_route.add_argument("--log", default=DEFAULT_LOG)
     p_route.set_defaults(func=cmd_route)
@@ -677,6 +696,8 @@ def main(argv=None):
     p_batch.set_defaults(func=cmd_route_batch)
 
     p_stats = sub.add_parser("stats", help="Show routing totals and savings")
+    p_stats.add_argument("--json", action="store_true",
+                         help="Print the summary as one JSON object")
     p_stats.add_argument("--config", default=DEFAULT_CONFIG)
     p_stats.add_argument("--log", default=DEFAULT_LOG)
     p_stats.set_defaults(func=cmd_stats)
