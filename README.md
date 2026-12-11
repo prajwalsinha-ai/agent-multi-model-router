@@ -94,6 +94,21 @@ logged to router-log.jsonl
 
 Blank lines and lines starting with `#` are skipped. `--tokens` applies to every task in the file, and `--dry-run` prints the decisions without logging them. A task refused by the monthly budget or the per-request token cap is reported as an error and the batch carries on with the rest; the batch exits 1 if any task failed.
 
+## Input and output tokens
+
+Providers bill output tokens at several times the input price, so a single total can hide the real cost: 2,000 tokens that are mostly input cost far less than 2,000 tokens that are mostly output. Pass the split instead of a total and the estimate uses each side's own price:
+
+```bash
+python3 router.py route --task "summarise the 80k-token report" --input-tokens 80000 --output-tokens 4000
+```
+
+```text
+tokens: 80000 in / 4000 out
+estimated cost: $0.0400
+```
+
+The log records `input_tokens` and `output_tokens` alongside `tokens` (the total), and the per-request token cap applies to the total. `--tokens` and the split flags cannot be used together; mixing them is refused with a clean error. Either half may be given on its own, the missing half counts as 0. `route-batch` takes the same flags, applied to every task in the file.
+
 ## How routing works
 
 1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
@@ -132,7 +147,7 @@ Edit `router.json`. The prices shipped are **example values only**, set them to 
 }
 ```
 
-Cost estimates assume half the tokens are input and half are output. They are a planning aid, not a bill. Run `stats` weekly and compare with your real provider bill.
+Cost estimates assume half the tokens are input and half are output unless you pass the real split with `--input-tokens` / `--output-tokens` (see above). They are a planning aid, not a bill. Run `stats` weekly and compare with your real provider bill.
 
 ## Monthly budget
 
@@ -174,7 +189,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-58 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, config validation, and the CLI end to end.
+66 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, config validation, and the CLI end to end.
 
 ## Limits
 
