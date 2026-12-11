@@ -55,6 +55,9 @@ python3 router.py stats
 tasks routed: 2
   cheap-model: 1
   strong-model: 1
+spend by model:
+  cheap-model: $0.0015 (2000 tokens)
+  strong-model: $0.0720 (8000 tokens)
 estimated spent: $0.0735
 estimated saved vs always using the strong model: $0.0165
 ```
@@ -189,7 +192,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-66 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, config validation, and the CLI end to end.
+69 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, config validation, and the CLI end to end.
 
 ## Limits
 
