@@ -790,3 +790,107 @@ def test_empty_log_stats(tmp_path):
     summary = router.summarise(router.read_log(str(tmp_path / "nope.jsonl")))
     assert summary["tasks"] == 0
     assert summary["estimated_saved_vs_all_strong_usd"] == 0.0
+
+
+def test_estimate_cost_split_uses_real_split(config):
+    # Cheap model, 1800 input + 200 output: 1800*0.25 + 200*1.25
+    # per million = 0.00045 + 0.00025 = 0.0007. The old 50/50 split
+    # of the same 2000 tokens would give 0.0015, so a split matters.
+    assert router.estimate_cost("cheap", 2000, config, 1800, 200) == 0.0007
+    assert router.estimate_cost("cheap", 2000, config) == 0.0015
+    # Strong model, same split: 1800*3 + 200*15 per million = 0.0084.
+    assert router.estimate_cost("strong", 2000, config, 1800, 200) == 0.0084
+    # One half on its own counts the other as 0.
+    assert router.estimate_cost("cheap", 1000, config, 1000, None) == 0.00025
+
+
+def test_route_with_split_tokens_logs_split(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), input_tokens=1800, output_tokens=200)
+    assert record["model_key"] == "cheap"
+    assert record["tokens"] == 2000
+    assert record["input_tokens"] == 1800
+    assert record["output_tokens"] == 200
+    assert record["estimated_cost_usd"] == 0.0007
+    assert record["saved_vs_strong_usd"] == 0.0077
+    saved = router.read_log(str(log))
+    assert saved[0]["input_tokens"] == 1800
+    assert saved[0]["output_tokens"] == 200
+
+
+def test_split_and_total_tokens_rejected(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="not both"):
+        router.route("fix the typo in the README", 2000, config, str(log),
+                     input_tokens=1800, output_tokens=200)
+    assert not log.exists()
+
+
+def test_negative_split_tokens_rejected(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="must not be negative"):
+        router.route("fix the typo in the README", 0, config, str(log),
+                     input_tokens=-5)
+    assert not log.exists()
+
+
+def test_token_cap_applies_to_split_total(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config = dict(config)
+    config["max_tokens_per_request"] = 1000
+    # 600 + 500 = 1100 tokens in total, over the cap.
+    with pytest.raises(ValueError, match="token cap exceeded"):
+        router.route("fix the typo in the README", 0, config, str(log),
+                     input_tokens=600, output_tokens=500)
+    assert not log.exists()
+    # Exactly at the cap is allowed.
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), input_tokens=600, output_tokens=400)
+    assert record["tokens"] == 1000
+
+
+def test_cli_route_with_split_tokens(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README",
+         "--input-tokens", "1800", "--output-tokens", "200",
+         "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "tokens: 1800 in / 200 out" in out.stdout
+    assert "estimated cost: $0.0007" in out.stdout
+    saved = router.read_log(str(log))
+    assert saved[0]["input_tokens"] == 1800
+    assert saved[0]["output_tokens"] == 200
+    assert saved[0]["tokens"] == 2000
+
+
+def test_cli_route_rejects_mixed_tokens(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "route",
+         "--task", "fix the typo in the README", "--tokens", "2000",
+         "--input-tokens", "1800", "--log", str(log)],
+        capture_output=True, text=True, cwd=here,
+    )
+    assert out.returncode != 0
+    assert "not both" in out.stderr
+    assert "Traceback" not in out.stderr
+    assert not log.exists()
+
+
+def test_route_batch_with_split_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README", "refactor the auth module"],
+        0, config, str(log), input_tokens=1800, output_tokens=200,
+    )
+    assert result["failed"] == []
+    assert [r["model_key"] for r in result["routed"]] == ["cheap", "strong"]
+    assert all(r["input_tokens"] == 1800 for r in result["routed"])
+    assert all(r["tokens"] == 2000 for r in result["routed"])
+    assert len(router.read_log(str(log))) == 2
