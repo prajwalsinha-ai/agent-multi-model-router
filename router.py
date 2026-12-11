@@ -396,11 +396,21 @@ def iso_week(timestamp):
 def summarise(records):
     total = len(records)
     by_model = {}
+    by_model_spend = {}
+    by_model_tokens = {}
     by_week = {}
     spent = 0.0
     saved = 0.0
     for r in records:
         by_model[r["model"]] = by_model.get(r["model"], 0) + 1
+        by_model_spend[r["model"]] = round(
+            by_model_spend.get(r["model"], 0.0)
+            + r.get("estimated_cost_usd", 0.0),
+            4,
+        )
+        by_model_tokens[r["model"]] = (
+            by_model_tokens.get(r["model"], 0) + r.get("tokens", 0)
+        )
         spent += r.get("estimated_cost_usd", 0.0)
         saved += r.get("saved_vs_strong_usd", 0.0)
         week = by_week.setdefault(
@@ -426,6 +436,8 @@ def summarise(records):
     return {
         "tasks": total,
         "by_model": by_model,
+        "by_model_spend": by_model_spend,
+        "by_model_tokens": by_model_tokens,
         "by_week": by_week,
         "estimated_spent_usd": round(spent, 4),
         "estimated_saved_vs_all_strong_usd": round(saved, 4),
@@ -523,6 +535,13 @@ def cmd_stats(args):
     print(f"tasks routed: {summary['tasks']}")
     for model, count in summary["by_model"].items():
         print(f"  {model}: {count}")
+    if summary["by_model_spend"]:
+        # Per-model spend, so you can see which tier is eating the
+        # budget instead of only how many tasks each tier ran.
+        print("spend by model:")
+        for model, spend in summary["by_model_spend"].items():
+            tokens = summary["by_model_tokens"].get(model, 0)
+            print(f"  {model}: ${spend:.4f} ({tokens} tokens)")
     print(f"estimated spent: ${summary['estimated_spent_usd']:.4f}")
     print(
         "estimated saved vs always using the strong model: "
