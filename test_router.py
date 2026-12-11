@@ -957,3 +957,56 @@ def test_route_batch_with_split_tokens(tmp_path, config):
     assert all(r["input_tokens"] == 1800 for r in result["routed"])
     assert all(r["tokens"] == 2000 for r in result["routed"])
     assert len(router.read_log(str(log))) == 2
+
+
+def _cli(tmp_path, *argv):
+    here = os.path.dirname(os.path.abspath(__file__))
+    return subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), *argv],
+        capture_output=True, text=True, cwd=here,
+    )
+
+
+def test_cli_route_json(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task", "fix the typo in the README",
+               "--tokens", "2000", "--json", "--log", str(log))
+    assert out.returncode == 0
+    payload = json.loads(out.stdout)
+    assert payload["model_key"] == "cheap"
+    assert payload["difficulty"] == "easy"
+    assert payload["logged"] is True
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_cli_route_json_dry_run_not_logged(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task", "refactor the auth module",
+               "--tokens", "8000", "--json", "--dry-run",
+               "--log", str(log))
+    assert out.returncode == 0
+    payload = json.loads(out.stdout)
+    assert payload["model_key"] == "strong"
+    assert payload["logged"] is False
+    assert not log.exists()
+
+
+def test_cli_stats_json(tmp_path):
+    log = tmp_path / "log.jsonl"
+    _cli(tmp_path, "route", "--task", "fix the typo in the README",
+         "--tokens", "2000", "--log", str(log))
+    out = _cli(tmp_path, "stats", "--json", "--log", str(log))
+    assert out.returncode == 0
+    payload = json.loads(out.stdout)
+    assert payload["tasks"] == 1
+    assert payload["by_model_spend"] == {"cheap-model": 0.0015}
+    assert payload["estimated_spent_usd"] == 0.0015
+
+
+def test_cli_stats_json_empty_log(tmp_path):
+    out = _cli(tmp_path, "stats", "--json",
+               "--log", str(tmp_path / "missing.jsonl"))
+    assert out.returncode == 0
+    payload = json.loads(out.stdout)
+    assert payload["tasks"] == 0
+    assert payload["by_model"] == {}
