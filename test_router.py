@@ -286,6 +286,69 @@ def test_stats_counts_savings(tmp_path, config):
     assert summary["estimated_saved_vs_all_strong_usd"] == 8.25
 
 
+def test_stats_breaks_down_spend_by_model(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    router.route("fix the typo in the README", 1_000_000, config, str(log))
+    router.route("refactor the auth module", 1_000_000, config, str(log))
+    router.route("fix the typo in the changelog", 2_000_000, config, str(log))
+    summary = router.summarise(router.read_log(str(log)))
+    # cheap: 0.75 on 1M tokens + 1.50 on 2M = 2.25; strong: 9.0 on 1M
+    assert summary["by_model_spend"] == {
+        "cheap-model": 2.25,
+        "strong-model": 9.0,
+    }
+    assert summary["by_model_tokens"] == {
+        "cheap-model": 3_000_000,
+        "strong-model": 1_000_000,
+    }
+
+
+def test_stats_empty_log_has_no_spend_breakdown():
+    summary = router.summarise([])
+    assert summary["by_model_spend"] == {}
+    assert summary["by_model_tokens"] == {}
+
+
+def test_cli_stats_shows_spend_by_model(tmp_path):
+    log = tmp_path / "log.jsonl"
+    here = os.path.dirname(os.path.abspath(__file__))
+    rows = [
+        {
+            "timestamp": "2026-12-07T10:00:00+00:00",
+            "task": "fix the typo in the README",
+            "difficulty": "easy",
+            "reasons": ["easy keyword: typo"],
+            "model": "cheap-model",
+            "model_key": "cheap",
+            "tokens": 1_000_000,
+            "estimated_cost_usd": 0.75,
+            "saved_vs_strong_usd": 8.25,
+        },
+        {
+            "timestamp": "2026-12-07T11:00:00+00:00",
+            "task": "refactor the auth module",
+            "difficulty": "hard",
+            "reasons": ["hard keyword: refactor"],
+            "model": "strong-model",
+            "model_key": "strong",
+            "tokens": 1_000_000,
+            "estimated_cost_usd": 9.0,
+            "saved_vs_strong_usd": 0.0,
+        },
+    ]
+    log.write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "router.py"), "stats",
+         "--log", str(log)],
+        capture_output=True, text=True, cwd=here, check=True,
+    )
+    assert "spend by model:" in out.stdout
+    assert "cheap-model: $0.7500 (1000000 tokens)" in out.stdout
+    assert "strong-model: $9.0000 (1000000 tokens)" in out.stdout
+
+
 def test_weekly_summary_groups_by_iso_week():
     # 2026-12-07 is a Monday in ISO week 50; 2026-11-30 is the Monday
     # of week 49. Two tasks in week 50, one in week 49.
