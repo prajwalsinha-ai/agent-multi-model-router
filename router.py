@@ -11,6 +11,8 @@ Usage:
     python3 router.py route --task "refactor the auth module" --tokens 8000
     python3 router.py route --task "fix the typo in README" --override strong
     python3 router.py route --task "fix the typo in README" --dry-run
+    python3 router.py route --task "summarise the 80k-token report" \
+        --input-tokens 80000 --output-tokens 4000
     python3 router.py route-batch --file tasks.txt [--tokens 2000]
     python3 router.py stats [--config router.json] [--log router-log.jsonl]
     python3 router.py export --format csv [--log router-log.jsonl] [--out log.csv]
@@ -170,13 +172,23 @@ def pick_model(difficulty, config):
     return config.get("default_model", "cheap")
 
 
-def estimate_cost(model, tokens, config):
-    """Rough cost in USD. Assumes half the tokens are input, half output.
-    Returns 0.0 when tokens is unknown; the estimate is a planning aid,
-    not a bill."""
+def estimate_cost(model, tokens, config, input_tokens=None,
+                  output_tokens=None):
+    """Rough cost in USD. With a token split, input and output tokens
+    are priced at their own rates; without one, half the tokens are
+    assumed input and half output. Returns 0.0 when tokens is unknown;
+    the estimate is a planning aid, not a bill."""
     if not tokens:
         return 0.0
     entry = config["models"][model]
+    if input_tokens is not None or output_tokens is not None:
+        in_tokens = input_tokens or 0
+        out_tokens = output_tokens or 0
+        return round(
+            in_tokens / 1_000_000 * entry["price_per_1m_input_usd"]
+            + out_tokens / 1_000_000 * entry["price_per_1m_output_usd"],
+            6,
+        )
     half = tokens / 2
     return round(
         half / 1_000_000 * entry["price_per_1m_input_usd"]
@@ -203,7 +215,8 @@ def month_spent(records, now=None):
     return round(spent, 6)
 
 
-def route(task, tokens, config, log_path, override=None, dry_run=False):
+def route(task, tokens, config, log_path, override=None, dry_run=False,
+          input_tokens=None, output_tokens=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -211,6 +224,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     log record. Overriding to "medium" needs a medium model in the
     config, otherwise it raises ValueError.
     dry_run: when True, return the decision without writing to the log.
+    input_tokens/output_tokens: pass the split instead of a single
+    token total. The two ways of counting are mutually exclusive:
+    passing --tokens together with a split raises ValueError, and a
+    negative split count does too. The log records the split and
+    "tokens" holds the total (input + output); the cost uses the real
+    split instead of the 50/50 assumption, and the per-request token
+    cap applies to the total. Either split count may be given on its
+    own; the missing half counts as 0.
     monthly_budget_usd: when set in the config, a real (non-dry-run)
     route is refused with ValueError once this month's estimated spend
     plus the new task's cost would pass the cap, and the record carries
@@ -226,6 +247,19 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
     if override == "medium" and "medium" not in config.get("models", {}):
         raise ValueError("config has no 'medium' model to override to")
+    if input_tokens is not None or output_tokens is not None:
+        if tokens:
+            raise ValueError(
+                "pass either --tokens or --input-tokens/--output-tokens, "
+                "not both"
+            )
+        for name, value in (
+            ("input_tokens", input_tokens),
+            ("output_tokens", output_tokens),
+        ):
+            if value is not None and value < 0:
+                raise ValueError(f"{name} must not be negative")
+        tokens = (input_tokens or 0) + (output_tokens or 0)
     cap = config.get("max_tokens_per_request")
     if cap and not dry_run and tokens and tokens > cap:
         raise ValueError(
@@ -239,8 +273,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
     else:
         model_key = pick_model(difficulty, config)
     model = config["models"][model_key]
-    cost = estimate_cost(model_key, tokens, config)
-    strong_cost = estimate_cost("strong", tokens, config)
+    cost = estimate_cost(model_key, tokens, config,
+                         input_tokens, output_tokens)
+    strong_cost = estimate_cost("strong", tokens, config,
+                                input_tokens, output_tokens)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -270,6 +306,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False):
         "estimated_cost_usd": cost,
         "saved_vs_strong_usd": saved,
     }
+    if input_tokens is not None or output_tokens is not None:
+        record["input_tokens"] = input_tokens or 0
+        record["output_tokens"] = output_tokens or 0
     if override is not None:
         record["override"] = True
     if budget_warning:
@@ -297,19 +336,30 @@ def read_task_file(path):
     return tasks
 
 
-def route_batch(tasks, tokens, config, log_path, dry_run=False):
+def route_batch(tasks, tokens, config, log_path, dry_run=False,
+                input_tokens=None, output_tokens=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
     apply per task. A task refused by a cap is recorded as failed and
     the batch continues with the rest; refused tasks are never logged.
+    A token split (--input-tokens/--output-tokens) applies to every
+    task, like --tokens does. Mixing --tokens with a split is refused
+    up front, before any task is routed.
     Returns {"routed": [records], "failed": [(task, error), ...]}.
     """
+    if (input_tokens is not None or output_tokens is not None) and tokens:
+        raise ValueError(
+            "pass either --tokens or --input-tokens/--output-tokens, "
+            "not both"
+        )
     routed = []
     failed = []
     for task in tasks:
         try:
-            record = route(task, tokens, config, log_path, dry_run=dry_run)
+            record = route(task, tokens, config, log_path, dry_run=dry_run,
+                           input_tokens=input_tokens,
+                           output_tokens=output_tokens)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -386,11 +436,13 @@ def cmd_route(args):
     config = load_config(args.config)
     try:
         record = route(args.task, args.tokens, config, args.log,
-                       override=args.override, dry_run=args.dry_run)
+                       override=args.override, dry_run=args.dry_run,
+                       input_tokens=args.input_tokens,
+                       output_tokens=args.output_tokens)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
-        # the per-request cap: a clean error on stderr and a non-zero
-        # exit, not a traceback.
+        # the per-request cap, or --tokens mixed with a token split:
+        # a clean error on stderr and a non-zero exit, not a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"task: {record['task']}")
@@ -400,7 +452,12 @@ def cmd_route(args):
         print(f"overridden: routing decision forced to {record['model']}")
     if record.get("budget_warning"):
         print(f"warning: {record['budget_warning']}")
-    if args.tokens:
+    if "input_tokens" in record:
+        print(
+            f"tokens: {record['input_tokens']} in / "
+            f"{record['output_tokens']} out"
+        )
+    if args.tokens or "input_tokens" in record:
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -422,8 +479,16 @@ def cmd_route_batch(args):
     if not tasks:
         print(f"no tasks found in {args.file}")
         return 1
-    result = route_batch(tasks, args.tokens, config, args.log,
-                         dry_run=args.dry_run)
+    try:
+        result = route_batch(tasks, args.tokens, config, args.log,
+                             dry_run=args.dry_run,
+                             input_tokens=args.input_tokens,
+                             output_tokens=args.output_tokens)
+    except ValueError as exc:
+        # --tokens mixed with a token split: refused up front, before
+        # any task is routed.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     for record in result["routed"]:
         print(
             f"{record['task']} -> {record['model']} "
@@ -555,6 +620,12 @@ def main(argv=None):
     p_route.add_argument("--task", required=True, help="The task in plain words")
     p_route.add_argument("--tokens", type=int, default=0,
                          help="Expected tokens (0 = unknown)")
+    p_route.add_argument("--input-tokens", type=int, default=None,
+                         help="Expected input tokens; use with "
+                              "--output-tokens instead of --tokens")
+    p_route.add_argument("--output-tokens", type=int, default=None,
+                         help="Expected output tokens; use with "
+                              "--input-tokens instead of --tokens")
     p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
@@ -574,6 +645,12 @@ def main(argv=None):
     )
     p_batch.add_argument("--tokens", type=int, default=0,
                          help="Expected tokens per task (0 = unknown)")
+    p_batch.add_argument("--input-tokens", type=int, default=None,
+                         help="Expected input tokens per task; use with "
+                              "--output-tokens instead of --tokens")
+    p_batch.add_argument("--output-tokens", type=int, default=None,
+                         help="Expected output tokens per task; use with "
+                              "--input-tokens instead of --tokens")
     p_batch.add_argument("--dry-run", action="store_true",
                          help="Print the routing decisions without logging them")
     p_batch.add_argument("--config", default=DEFAULT_CONFIG)
