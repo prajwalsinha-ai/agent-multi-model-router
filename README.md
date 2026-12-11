@@ -97,6 +97,25 @@ logged to router-log.jsonl
 
 Blank lines and lines starting with `#` are skipped. `--tokens` applies to every task in the file, and `--dry-run` prints the decisions without logging them. A task refused by the monthly budget or the per-request token cap is reported as an error and the batch carries on with the rest; the batch exits 1 if any task failed.
 
+## JSON output for scripts
+
+Other agents and scripts should not have to parse the human-readable
+text. Add `--json` to `route` or `stats` to get one JSON object on
+stdout instead:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --json
+python3 router.py stats --json
+```
+
+`route --json` prints the log record (task, difficulty, reasons,
+model, tokens, estimated cost and saving) plus `"logged": true`, or
+`false` on a `--dry-run`. `stats --json` prints the summary (task
+counts, spend and tokens by model, weekly breakdown, totals), plus
+the monthly budget and per-request token cap when they are set in
+`router.json`. Errors still go to stderr with a non-zero exit, so a
+failed route never looks like a decision.
+
 ## Input and output tokens
 
 Providers bill output tokens at several times the input price, so a single total can hide the real cost: 2,000 tokens that are mostly input cost far less than 2,000 tokens that are mostly output. Pass the split instead of a total and the estimate uses each side's own price:
@@ -192,7 +211,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-69 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, config validation, and the CLI end to end.
+73 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
