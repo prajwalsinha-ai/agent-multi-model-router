@@ -1010,3 +1010,43 @@ def test_cli_stats_json_empty_log(tmp_path):
     payload = json.loads(out.stdout)
     assert payload["tasks"] == 0
     assert payload["by_model"] == {}
+
+
+def test_fallback_chain_escalates_then_degrades(config):
+    assert router.fallback_chain("cheap", config) == [
+        "medium-model", "strong-model"]
+    assert router.fallback_chain("medium", config) == [
+        "strong-model", "cheap-model"]
+    assert router.fallback_chain("strong", config) == [
+        "medium-model", "cheap-model"]
+
+
+def test_fallback_chain_without_medium(config):
+    config = dict(config)
+    config["models"] = {k: v for k, v in config["models"].items()
+                        if k != "medium"}
+    assert router.fallback_chain("cheap", config) == ["strong-model"]
+    assert router.fallback_chain("strong", config) == ["cheap-model"]
+
+
+def test_route_record_carries_fallback(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log))
+    assert record["fallback"] == ["medium-model", "strong-model"]
+    assert router.read_log(str(log))[0]["fallback"] == record["fallback"]
+    hard = router.route("refactor the auth module", 8000, config,
+                        str(log))
+    assert hard["fallback"] == ["medium-model", "cheap-model"]
+
+
+def test_cli_route_prints_fallback(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task", "fix the typo in the README",
+               "--tokens", "2000", "--log", str(log))
+    assert out.returncode == 0
+    assert "fallback: medium-model -> strong-model" in out.stdout
+    out = _cli(tmp_path, "route", "--task", "fix the typo in the README",
+               "--tokens", "2000", "--json", "--log", str(log))
+    assert json.loads(out.stdout)["fallback"] == [
+        "medium-model", "strong-model"]
