@@ -116,6 +116,25 @@ the monthly budget and per-request token cap when they are set in
 `router.json`. Errors still go to stderr with a non-zero exit, so a
 failed route never looks like a decision.
 
+## Fallback chain
+
+A single named model is a single point of failure: if that provider
+is down or rate-limiting you, the task fails. Every routing decision
+therefore carries a fallback chain, the other configured models in
+the order to try them:
+
+```text
+model: cheap-model
+fallback: medium-model -> strong-model
+```
+
+Stronger tiers come first, so falling back preserves quality; weaker
+tiers follow as a last resort, so even a strong-model outage still
+gets an answer (a hard task falls back to `medium-model -> cheap-model`).
+Tiers you have not configured are skipped. The chain is in the log
+record and in `route --json` output as `"fallback"`, so the agent
+calling the model can walk it on any error without re-routing.
+
 ## Input and output tokens
 
 Providers bill output tokens at several times the input price, so a single total can hide the real cost: 2,000 tokens that are mostly input cost far less than 2,000 tokens that are mostly output. Pass the split instead of a total and the estimate uses each side's own price:
@@ -211,7 +230,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-73 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, JSON output, config validation, and the CLI end to end.
+77 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
