@@ -173,6 +173,23 @@ def pick_model(difficulty, config):
     return config.get("default_model", "cheap")
 
 
+TIER_ORDER = ("cheap", "medium", "strong")
+
+
+def fallback_chain(model_key, config):
+    """Ordered model names to try if the chosen model fails.
+
+    Stronger tiers come first, so a fallback preserves (or improves)
+    quality; weaker tiers follow as a last resort, so an outage on
+    the strong model still gets an answer instead of an error.
+    Tiers not present in the config are skipped.
+    """
+    models = config.get("models", {})
+    idx = TIER_ORDER.index(model_key)
+    keys = list(TIER_ORDER[idx + 1:]) + list(reversed(TIER_ORDER[:idx]))
+    return [models[k]["name"] for k in keys if k in models]
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None):
     """Rough cost in USD. With a token split, input and output tokens
@@ -243,6 +260,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cap; a request exactly at the cap is allowed, and a token count of
     0 (unknown) is never refused. Dry runs are planning only, so the
     cap does not apply to them either.
+    The record carries "fallback": the ordered list of other model
+    names to try if the chosen model errors or rate-limits
+    (stronger tiers first, then weaker ones as a last resort).
     """
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -306,6 +326,7 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         "tokens": tokens,
         "estimated_cost_usd": cost,
         "saved_vs_strong_usd": saved,
+        "fallback": fallback_chain(model_key, config),
     }
     if input_tokens is not None or output_tokens is not None:
         record["input_tokens"] = input_tokens or 0
@@ -466,6 +487,8 @@ def cmd_route(args):
     print(f"task: {record['task']}")
     print(f"difficulty: {record['difficulty']} ({'; '.join(record['reasons'])})")
     print(f"model: {record['model']}")
+    if record.get("fallback"):
+        print(f"fallback: {' -> '.join(record['fallback'])}")
     if record.get("override"):
         print(f"overridden: routing decision forced to {record['model']}")
     if record.get("budget_warning"):
