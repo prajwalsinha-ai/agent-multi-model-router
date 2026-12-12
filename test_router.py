@@ -1213,3 +1213,76 @@ def test_cli_cached_input_and_models_price(tmp_path):
     assert "estimated cost: $0.0106" in out.stdout
     out = _cli(tmp_path, "models")
     assert "$0.025/1M cached input" in out.stdout
+
+
+def test_estimate_cost_batch_api_halves_and_stacks_with_cache(config):
+    # 2000 tokens on cheap is $0.0015 synchronous, $0.00075 on the
+    # async batch lane at the usual 50% discount.
+    assert router.estimate_cost("cheap", 2000, config) == 0.0015
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True) == 0.00075
+    # The discounts stack: the cached-input example ($0.0106) halves.
+    assert router.estimate_cost(
+        "cheap", 84_000, config, input_tokens=80_000,
+        output_tokens=4_000, cached_input_tokens=64_000,
+        batch_api=True) == 0.0053
+
+
+def test_route_batch_api_logs_discount_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), batch_api=True)
+    assert record["batch_api"] is True
+    assert record["batch_discount_percent"] == 50
+    assert record["estimated_cost_usd"] == 0.00075
+    # Strong on the batch lane too: $0.018 halves to $0.009, so the
+    # saving isolates routing, not the batch discount.
+    assert record["saved_vs_strong_usd"] == 0.00825
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "batch_api" not in plain
+
+
+def test_batch_discount_configurable_and_null_means_none(config):
+    # Some providers discount less (20%); null means no discount.
+    config["batch_api_discount_percent"] = 20
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True) == 0.0012
+    config["batch_api_discount_percent"] = None
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True) == 0.0015
+    del config["batch_api_discount_percent"]
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True) == 0.00075
+
+
+def test_batch_discount_bad_value_rejected(config):
+    for bad in (100, -5, True, "50"):
+        config["batch_api_discount_percent"] = bad
+        with pytest.raises(ValueError, match="batch_api_discount"):
+            router.validate_config(config)
+
+
+def test_route_batch_batch_api_and_stats_count(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README", "refactor the auth module"],
+        2000, config, str(log), batch_api=True)
+    assert result["failed"] == []
+    assert all(r["batch_api"] for r in result["routed"])
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["batch_api_tasks"] == 2
+    assert router.summarise([])["batch_api_tasks"] == 0
+
+
+def test_cli_batch_api_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--batch-api", "--log", str(log))
+    assert out.returncode == 0
+    assert "batch API: async lane, 50% discount applied" in out.stdout
+    assert "estimated cost: $0.0008" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert out.returncode == 0
+    assert "batch API tasks: 1" in out.stdout
