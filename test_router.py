@@ -1286,3 +1286,89 @@ def test_cli_batch_api_and_stats(tmp_path):
     out = _cli(tmp_path, "stats", "--log", str(log))
     assert out.returncode == 0
     assert "batch API tasks: 1" in out.stdout
+
+
+def test_estimate_cost_cache_write_uses_write_rate(config):
+    # 80k in (64k cache read, 8k cache write, 8k fresh) + 4k out on
+    # cheap ($0.25 in, $0.025 read, $0.3125 write, $1.25 out):
+    # $0.002 + $0.0016 + $0.0025 + $0.005 = $0.0111. Pricing the
+    # write at the plain input rate would give $0.0106, understating
+    # the call that warms the cache.
+    cost = router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000,
+                                cache_write_input_tokens=8_000)
+    assert cost == 0.0111
+    # No declared write price: 1.25x the input rate is assumed.
+    del config["models"]["cheap"]["price_per_1m_cache_write_input_usd"]
+    assert router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000,
+                                cache_write_input_tokens=8_000) == 0.0111
+
+
+def test_route_with_cache_write_logs_and_prices_it(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), input_tokens=80_000,
+                          output_tokens=4_000,
+                          cached_input_tokens=64_000,
+                          cache_write_input_tokens=8_000)
+    assert record["cache_write_input_tokens"] == 8_000
+    assert record["estimated_cost_usd"] == 0.0111
+    # Strong ($3 in / $0.30 read / $3.75 write / $15 out): $0.1332.
+    assert record["saved_vs_strong_usd"] == 0.1221
+    assert router.read_log(str(log))[0]["cache_write_input_tokens"] == 8_000
+
+
+def test_cache_write_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    # Reads plus writes are disjoint subsets of the input.
+    with pytest.raises(ValueError, match="cannot pass input_tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=10_000, cached_input_tokens=8_000,
+                     cache_write_input_tokens=4_000)
+    with pytest.raises(ValueError, match="needs --input-tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     output_tokens=100, cache_write_input_tokens=50)
+    with pytest.raises(ValueError, match="must not be negative"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000, cache_write_input_tokens=-1)
+    assert router.read_log(str(log)) == []
+
+
+def test_cache_write_price_bad_value_rejected(config):
+    config["models"]["cheap"]["price_per_1m_cache_write_input_usd"] = -1
+    with pytest.raises(ValueError, match="cache_write_input"):
+        router.validate_config(config)
+
+
+def test_route_batch_with_cache_write(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README"], 0, config, str(log),
+        input_tokens=80_000, output_tokens=4_000,
+        cached_input_tokens=64_000, cache_write_input_tokens=8_000)
+    assert result["failed"] == []
+    assert result["routed"][0]["estimated_cost_usd"] == 0.0111
+    with pytest.raises(ValueError, match="cache-write-input-tokens"):
+        router.route_batch(["fix the typo"], 0, config, str(log),
+                           cache_write_input_tokens=10)
+
+
+def test_cli_cache_write_and_models_price(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README",
+               "--input-tokens", "80000",
+               "--cached-input-tokens", "64000",
+               "--cache-write-input-tokens", "8000",
+               "--output-tokens", "4000", "--log", str(log))
+    assert out.returncode == 0
+    assert "tokens: 80000 in (64000 cached, 8000 cache write) / 4000 out" \
+        in out.stdout
+    assert "estimated cost: $0.0111" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert "$0.3125/1M cache write" in out.stdout
