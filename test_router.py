@@ -1129,3 +1129,87 @@ def test_cli_context_escalation_and_models_window(tmp_path, config):
     assert "context: escalated from cheap tier" in out.stdout
     out = _cli(tmp_path, "models")
     assert "128000 token context" in out.stdout
+
+
+def test_estimate_cost_cached_input_uses_cached_rate(config):
+    # 80k in (64k cached) + 4k out on cheap ($0.25 in, $0.025
+    # cached, $1.25 out): 16k full + 64k cached + 4k out = $0.0106,
+    # against $0.025 if the cached part billed at the full rate.
+    cost = router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000)
+    assert cost == 0.0106
+    # No declared cached price: a tenth of the input rate is assumed.
+    del config["models"]["cheap"]["price_per_1m_cached_input_usd"]
+    assert router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000) == 0.0106
+
+
+def test_route_with_cached_input_logs_and_prices_it(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), input_tokens=80_000,
+                          output_tokens=4_000,
+                          cached_input_tokens=64_000)
+    assert record["model"] == "cheap-model"
+    assert record["cached_input_tokens"] == 64_000
+    assert record["estimated_cost_usd"] == 0.0106
+    # Strong at $3 in / $0.30 cached / $15 out would cost $0.1272.
+    assert record["saved_vs_strong_usd"] == 0.1166
+    assert router.read_log(str(log))[0]["cached_input_tokens"] == 64_000
+
+
+def test_cached_input_past_input_rejected(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="cannot pass input_tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000, output_tokens=100,
+                     cached_input_tokens=2_000)
+    assert router.read_log(str(log)) == []
+
+
+def test_cached_input_needs_input_and_non_negative(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="needs --input-tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     output_tokens=100, cached_input_tokens=50)
+    with pytest.raises(ValueError, match="must not be negative"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000, cached_input_tokens=-1)
+    assert router.read_log(str(log)) == []
+
+
+def test_cached_price_bad_value_rejected(config):
+    config["models"]["cheap"]["price_per_1m_cached_input_usd"] = -0.01
+    with pytest.raises(ValueError, match="cached_input"):
+        router.validate_config(config)
+
+
+def test_route_batch_with_cached_input(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README"], 0, config, str(log),
+        input_tokens=80_000, output_tokens=4_000,
+        cached_input_tokens=64_000)
+    assert result["failed"] == []
+    assert result["routed"][0]["estimated_cost_usd"] == 0.0106
+    with pytest.raises(ValueError, match="cached-input-tokens"):
+        router.route_batch(["fix the typo"], 0, config, str(log),
+                           cached_input_tokens=10)
+
+
+def test_cli_cached_input_and_models_price(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README",
+               "--input-tokens", "80000",
+               "--cached-input-tokens", "64000",
+               "--output-tokens", "4000", "--log", str(log))
+    assert out.returncode == 0
+    assert "tokens: 80000 in (64000 cached) / 4000 out" in out.stdout
+    assert "estimated cost: $0.0106" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert "$0.025/1M cached input" in out.stdout
