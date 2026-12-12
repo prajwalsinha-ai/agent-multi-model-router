@@ -135,6 +135,32 @@ Tiers you have not configured are skipped. The chain is in the log
 record and in `route --json` output as `"fallback"`, so the agent
 calling the model can walk it on any error without re-routing.
 
+## Context-window escalation
+
+Difficulty says how smart the model must be; the context window says how much it can hold. A trivial task carrying 300k tokens of session history still cannot go to a 128k-window model. Declare each model's window in `router.json` and the router escalates before dispatch instead of letting the provider return a context-length error:
+
+```json
+{
+  "models": {
+    "cheap":  {"name": "cheap-model",  "context_window_tokens": 128000},
+    "medium": {"name": "medium-model", "context_window_tokens": 200000},
+    "strong": {"name": "strong-model", "context_window_tokens": 1000000}
+  }
+}
+```
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 150000
+```
+
+```text
+difficulty: easy (easy keyword: typo; context window: 150000 tokens exceeds cheap-model window of 128000, escalated to medium-model)
+model: medium-model
+context: escalated from cheap tier, task does not fit its context window
+```
+
+The decision moves to the cheapest stronger tier that fits, never further than it must. Models without a declared window are left alone, unknown token counts never escalate, and if no configured tier can hold the task the route is refused with a clean error and nothing is logged. Escalation applies even with `--override` and `--dry-run`: the window is a physical limit, not a preference. The log record carries `"context_escalated_from"` so you can see how often size, not difficulty, picked the model. `models` lists each declared window.
+
 ## Input and output tokens
 
 Providers bill output tokens at several times the input price, so a single total can hide the real cost: 2,000 tokens that are mostly input cost far less than 2,000 tokens that are mostly output. Pass the split instead of a total and the estimate uses each side's own price:
@@ -230,7 +256,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-77 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+83 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
