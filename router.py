@@ -110,6 +110,15 @@ def validate_config(config):
         for field in ("name", "price_per_1m_input_usd", "price_per_1m_output_usd"):
             if field not in model:
                 raise ValueError(f"model '{key}' is missing '{field}'")
+        window = model.get("context_window_tokens")
+        if window is not None and (
+            isinstance(window, bool) or not isinstance(window, int)
+            or window <= 0
+        ):
+            raise ValueError(
+                f"model '{key}' context_window_tokens must be a "
+                "positive whole number"
+            )
     if config.get("default_model", "cheap") not in models:
         raise ValueError("default_model must be one of the configured models")
     budget = config.get("monthly_budget_usd")
@@ -190,6 +199,44 @@ def fallback_chain(model_key, config):
     return [models[k]["name"] for k in keys if k in models]
 
 
+def escalate_for_context(model_key, tokens, config):
+    """Move a decision up a tier when the task cannot fit the window.
+
+    Difficulty says how smart the model must be; the context window
+    says how much it can hold. A trivial task carrying 300k tokens of
+    session history still cannot go to a 128k-window model, so when a
+    model declares context_window_tokens and the token count passes
+    it, the decision escalates to the cheapest stronger tier that
+    fits (a stronger tier with no declared window is assumed to fit:
+    the gate acts only on a provable mismatch). Unknown token counts
+    (0) and undeclared windows are left alone. If every stronger tier
+    provably cannot fit the task either, ValueError: sending it
+    anyway would just buy a context-length error.
+
+    Returns (model_key, reason) where reason is None when the
+    original tier already fits.
+    """
+    models = config.get("models", {})
+    window = models[model_key].get("context_window_tokens")
+    if not tokens or not window or tokens <= window:
+        return model_key, None
+    idx = TIER_ORDER.index(model_key)
+    for key in TIER_ORDER[idx + 1:]:
+        if key not in models:
+            continue
+        tier_window = models[key].get("context_window_tokens")
+        if not tier_window or tokens <= tier_window:
+            return key, (
+                f"context window: {tokens} tokens exceeds "
+                f"{models[model_key]['name']} window of {window}, "
+                f"escalated to {models[key]['name']}"
+            )
+    raise ValueError(
+        f"context window exceeded: {tokens} tokens fits no configured "
+        f"model (chosen {models[model_key]['name']} window is {window})"
+    )
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None):
     """Rough cost in USD. With a token split, input and output tokens
@@ -263,6 +310,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     The record carries "fallback": the ordered list of other model
     names to try if the chosen model errors or rate-limits
     (stronger tiers first, then weaker ones as a last resort).
+    context_window_tokens: when a model declares one and the token
+    count passes it, the decision escalates to the cheapest stronger
+    tier that fits (see escalate_for_context), even on an override
+    or a dry run: the window is a physical limit, not a preference.
+    The record then carries "context_escalated_from" with the tier
+    difficulty alone would have picked. If no tier fits, ValueError
+    and nothing is logged.
     """
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -293,6 +347,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         reasons = reasons + [f"override: forced to {override}"]
     else:
         model_key = pick_model(difficulty, config)
+    escalated_key, context_reason = escalate_for_context(
+        model_key, tokens, config
+    )
+    context_escalated_from = None
+    if context_reason:
+        context_escalated_from = model_key
+        model_key = escalated_key
+        reasons = reasons + [context_reason]
     model = config["models"][model_key]
     cost = estimate_cost(model_key, tokens, config,
                          input_tokens, output_tokens)
@@ -333,6 +395,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["output_tokens"] = output_tokens or 0
     if override is not None:
         record["override"] = True
+    if context_escalated_from:
+        record["context_escalated_from"] = context_escalated_from
     if budget_warning:
         record["budget_warning"] = budget_warning
     if dry_run:
@@ -491,6 +555,12 @@ def cmd_route(args):
         print(f"fallback: {' -> '.join(record['fallback'])}")
     if record.get("override"):
         print(f"overridden: routing decision forced to {record['model']}")
+    if record.get("context_escalated_from"):
+        print(
+            "context: escalated from "
+            f"{record['context_escalated_from']} tier, task does not "
+            "fit its context window"
+        )
     if record.get("budget_warning"):
         print(f"warning: {record['budget_warning']}")
     if "input_tokens" in record:
@@ -660,10 +730,13 @@ def cmd_export(args):
 def cmd_models(args):
     config = load_config(args.config)
     for key, model in config["models"].items():
+        window = model.get("context_window_tokens")
+        window_note = f", {window} token context" if window else ""
         print(
             f"{key}: {model['name']} "
             f"(${model['price_per_1m_input_usd']}/1M input, "
-            f"${model['price_per_1m_output_usd']}/1M output)"
+            f"${model['price_per_1m_output_usd']}/1M output"
+            f"{window_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
     return 0
