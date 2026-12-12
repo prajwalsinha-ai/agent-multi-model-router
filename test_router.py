@@ -1050,3 +1050,82 @@ def test_cli_route_prints_fallback(tmp_path):
                "--tokens", "2000", "--json", "--log", str(log))
     assert json.loads(out.stdout)["fallback"] == [
         "medium-model", "strong-model"]
+
+
+def _with_windows(config, cheap=128_000, medium=200_000, strong=1_000_000):
+    for key, window in (("cheap", cheap), ("medium", medium),
+                        ("strong", strong)):
+        if window is not None:
+            config["models"][key]["context_window_tokens"] = window
+    return config
+
+
+def test_context_window_escalates_easy_task(tmp_path, config):
+    # An easy task carrying more tokens than the cheap window goes to
+    # the cheapest stronger tier that fits, not straight to strong.
+    config = _with_windows(config)
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 150_000, config,
+                          str(log))
+    assert record["difficulty"] == "easy"
+    assert record["model"] == "medium-model"
+    assert record["context_escalated_from"] == "cheap"
+    assert any("context window" in r for r in record["reasons"])
+    assert router.read_log(str(log))[0]["model"] == "medium-model"
+
+
+def test_context_window_skips_tiers_that_do_not_fit(tmp_path, config):
+    config = _with_windows(config)
+    record = router.route("fix the typo in the README", 500_000, config,
+                          str(tmp_path / "log.jsonl"))
+    assert record["model"] == "strong-model"
+    assert record["context_escalated_from"] == "cheap"
+
+
+def test_context_window_left_alone_when_it_fits_or_unknown(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    # No windows declared: even a huge task routes on difficulty alone.
+    record = router.route("fix the typo in the README", 5_000_000, config,
+                          str(log))
+    assert record["model"] == "cheap-model"
+    assert "context_escalated_from" not in record
+    # Window declared but the task fits, and unknown tokens (0) too.
+    config = _with_windows(config)
+    record = router.route("fix the typo in the README", 128_000, config,
+                          str(log))
+    assert record["model"] == "cheap-model"
+    record = router.route("fix the typo in the README", 0, config, str(log))
+    assert record["model"] == "cheap-model"
+
+
+def test_context_window_refuses_when_no_tier_fits(tmp_path, config):
+    config = _with_windows(config)
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="context window exceeded"):
+        router.route("refactor the auth module", 2_000_000, config,
+                     str(log))
+    assert router.read_log(str(log)) == []
+
+
+def test_context_window_bad_value_rejected(config):
+    config["models"]["cheap"]["context_window_tokens"] = -1
+    with pytest.raises(ValueError, match="context_window_tokens"):
+        router.validate_config(config)
+
+
+def test_cli_context_escalation_and_models_window(tmp_path, config):
+    # A 150k-token easy task escalates cheap -> medium when windows
+    # are declared (temp config: the shipped one caps requests at
+    # 100k tokens), and models lists the shipped windows.
+    config_path = tmp_path / "router.json"
+    config_path.write_text(json.dumps(_with_windows(config)),
+                           encoding="utf-8")
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task", "fix the typo in the README",
+               "--tokens", "150000", "--config", str(config_path),
+               "--log", str(log))
+    assert out.returncode == 0
+    assert "model: medium-model" in out.stdout
+    assert "context: escalated from cheap tier" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert "128000 token context" in out.stdout
