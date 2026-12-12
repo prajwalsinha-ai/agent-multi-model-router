@@ -176,6 +176,21 @@ estimated cost: $0.0400
 
 The log records `input_tokens` and `output_tokens` alongside `tokens` (the total), and the per-request token cap applies to the total. `--tokens` and the split flags cannot be used together; mixing them is refused with a clean error. Either half may be given on its own, the missing half counts as 0. `route-batch` takes the same flags, applied to every task in the file.
 
+### Cached input tokens
+
+Most of an agent prompt repeats every call: the system prompt, tool definitions, project docs. Providers serve that repeated prefix from a prompt cache and bill cache reads at roughly a tenth of the input price, so pricing a mostly-cached prompt at the full input rate overstates its cost several times over. Say how much of the input is cached and the estimate prices that part at the cached rate:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --input-tokens 80000 --cached-input-tokens 64000 --output-tokens 4000
+```
+
+```text
+tokens: 80000 in (64000 cached) / 4000 out
+estimated cost: $0.0106
+```
+
+Cached tokens are a subset of the input, so `--cached-input-tokens` needs `--input-tokens` and cannot pass it; both mistakes are refused with a clean error and nothing is logged. Set each model's cached rate with `price_per_1m_cached_input_usd` in `router.json` (the shipped values are a tenth of the input price); a model without one is assumed to bill cache reads at a tenth of its input rate. Cached tokens still count toward the per-request token cap and the context window, because the model still holds them; they are just billed cheaper. The log records `cached_input_tokens`, `route-batch` takes the flag too, and `models` lists each declared cached price.
+
 ## How routing works
 
 1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
@@ -256,7 +271,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-83 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths and the input/output token split, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+90 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
