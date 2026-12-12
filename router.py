@@ -13,6 +13,9 @@ Usage:
     python3 router.py route --task "fix the typo in README" --dry-run
     python3 router.py route --task "summarise the 80k-token report" \
         --input-tokens 80000 --output-tokens 4000
+    python3 router.py route --task "review the guide" \
+        --input-tokens 80000 --cached-input-tokens 64000 \
+        --output-tokens 4000
     python3 router.py route-batch --file tasks.txt [--tokens 2000]
     python3 router.py route --task "fix the typo in README" --json
     python3 router.py stats [--config router.json] [--log router-log.jsonl] [--json]
@@ -72,16 +75,19 @@ def default_config():
                 "name": "cheap-model",
                 "price_per_1m_input_usd": 0.25,
                 "price_per_1m_output_usd": 1.25,
+                "price_per_1m_cached_input_usd": 0.025,
             },
             "medium": {
                 "name": "medium-model",
                 "price_per_1m_input_usd": 1.00,
                 "price_per_1m_output_usd": 5.00,
+                "price_per_1m_cached_input_usd": 0.10,
             },
             "strong": {
                 "name": "strong-model",
                 "price_per_1m_input_usd": 3.00,
                 "price_per_1m_output_usd": 15.00,
+                "price_per_1m_cached_input_usd": 0.30,
             },
         },
         "default_model": "cheap",
@@ -110,6 +116,16 @@ def validate_config(config):
         for field in ("name", "price_per_1m_input_usd", "price_per_1m_output_usd"):
             if field not in model:
                 raise ValueError(f"model '{key}' is missing '{field}'")
+        cached_price = model.get("price_per_1m_cached_input_usd")
+        if cached_price is not None and (
+            isinstance(cached_price, bool)
+            or not isinstance(cached_price, (int, float))
+            or cached_price < 0
+        ):
+            raise ValueError(
+                f"model '{key}' price_per_1m_cached_input_usd must be "
+                "a non-negative number"
+            )
         window = model.get("context_window_tokens")
         if window is not None and (
             isinstance(window, bool) or not isinstance(window, int)
@@ -238,19 +254,32 @@ def escalate_for_context(model_key, tokens, config):
 
 
 def estimate_cost(model, tokens, config, input_tokens=None,
-                  output_tokens=None):
+                  output_tokens=None, cached_input_tokens=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
-    assumed input and half output. Returns 0.0 when tokens is unknown;
-    the estimate is a planning aid, not a bill."""
+    assumed input and half output. Cached input tokens (a subset of
+    input_tokens served from the provider's prompt cache) are priced
+    at price_per_1m_cached_input_usd when declared, else at a tenth
+    of the input rate: cache reads bill around 0.1x input at the
+    major providers, so pricing a mostly-cached prompt at the full
+    input rate overstates its cost several times over. Returns 0.0
+    when tokens is unknown; the estimate is a planning aid, not a
+    bill."""
     if not tokens:
         return 0.0
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
         out_tokens = output_tokens or 0
+        cached = cached_input_tokens or 0
+        cached_price = entry.get(
+            "price_per_1m_cached_input_usd",
+            0.1 * entry["price_per_1m_input_usd"],
+        )
         return round(
-            in_tokens / 1_000_000 * entry["price_per_1m_input_usd"]
+            (in_tokens - cached) / 1_000_000
+            * entry["price_per_1m_input_usd"]
+            + cached / 1_000_000 * cached_price
             + out_tokens / 1_000_000 * entry["price_per_1m_output_usd"],
             6,
         )
@@ -281,7 +310,8 @@ def month_spent(records, now=None):
 
 
 def route(task, tokens, config, log_path, override=None, dry_run=False,
-          input_tokens=None, output_tokens=None):
+          input_tokens=None, output_tokens=None,
+          cached_input_tokens=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -317,6 +347,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     The record then carries "context_escalated_from" with the tier
     difficulty alone would have picked. If no tier fits, ValueError
     and nothing is logged.
+    cached_input_tokens: how many of input_tokens the provider
+    serves from its prompt cache, priced at the cached rate instead
+    of the full input rate (see estimate_cost). It is a subset of
+    the input, so it needs --input-tokens and cannot pass it; the
+    log records it as "cached_input_tokens". Cached tokens still
+    count toward the token cap and the context window: the model
+    still holds them, they are just billed cheaper.
     """
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -335,6 +372,18 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             if value is not None and value < 0:
                 raise ValueError(f"{name} must not be negative")
         tokens = (input_tokens or 0) + (output_tokens or 0)
+    if cached_input_tokens is not None:
+        if input_tokens is None:
+            raise ValueError(
+                "--cached-input-tokens needs --input-tokens: cached "
+                "tokens are a subset of the input"
+            )
+        if cached_input_tokens < 0:
+            raise ValueError("cached_input_tokens must not be negative")
+        if cached_input_tokens > input_tokens:
+            raise ValueError(
+                "cached_input_tokens cannot pass input_tokens"
+            )
     cap = config.get("max_tokens_per_request")
     if cap and not dry_run and tokens and tokens > cap:
         raise ValueError(
@@ -357,9 +406,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         reasons = reasons + [context_reason]
     model = config["models"][model_key]
     cost = estimate_cost(model_key, tokens, config,
-                         input_tokens, output_tokens)
+                         input_tokens, output_tokens,
+                         cached_input_tokens)
     strong_cost = estimate_cost("strong", tokens, config,
-                                input_tokens, output_tokens)
+                                input_tokens, output_tokens,
+                                cached_input_tokens)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -393,6 +444,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     if input_tokens is not None or output_tokens is not None:
         record["input_tokens"] = input_tokens or 0
         record["output_tokens"] = output_tokens or 0
+    if cached_input_tokens is not None:
+        record["cached_input_tokens"] = cached_input_tokens
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -423,7 +476,8 @@ def read_task_file(path):
 
 
 def route_batch(tasks, tokens, config, log_path, dry_run=False,
-                input_tokens=None, output_tokens=None):
+                input_tokens=None, output_tokens=None,
+                cached_input_tokens=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -431,7 +485,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
     the batch continues with the rest; refused tasks are never logged.
     A token split (--input-tokens/--output-tokens) applies to every
     task, like --tokens does. Mixing --tokens with a split is refused
-    up front, before any task is routed.
+    up front, before any task is routed, and so is a cached count
+    without an input count or past it.
     Returns {"routed": [records], "failed": [(task, error), ...]}.
     """
     if (input_tokens is not None or output_tokens is not None) and tokens:
@@ -439,13 +494,22 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "pass either --tokens or --input-tokens/--output-tokens, "
             "not both"
         )
+    if cached_input_tokens is not None and (
+        input_tokens is None or cached_input_tokens < 0
+        or cached_input_tokens > input_tokens
+    ):
+        raise ValueError(
+            "--cached-input-tokens needs --input-tokens and cannot "
+            "pass it"
+        )
     routed = []
     failed = []
     for task in tasks:
         try:
             record = route(task, tokens, config, log_path, dry_run=dry_run,
                            input_tokens=input_tokens,
-                           output_tokens=output_tokens)
+                           output_tokens=output_tokens,
+                           cached_input_tokens=cached_input_tokens)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -536,7 +600,8 @@ def cmd_route(args):
         record = route(args.task, args.tokens, config, args.log,
                        override=args.override, dry_run=args.dry_run,
                        input_tokens=args.input_tokens,
-                       output_tokens=args.output_tokens)
+                       output_tokens=args.output_tokens,
+                       cached_input_tokens=args.cached_input_tokens)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -564,8 +629,12 @@ def cmd_route(args):
     if record.get("budget_warning"):
         print(f"warning: {record['budget_warning']}")
     if "input_tokens" in record:
+        cached_note = (
+            f" ({record['cached_input_tokens']} cached)"
+            if "cached_input_tokens" in record else ""
+        )
         print(
-            f"tokens: {record['input_tokens']} in / "
+            f"tokens: {record['input_tokens']} in{cached_note} / "
             f"{record['output_tokens']} out"
         )
     if args.tokens or "input_tokens" in record:
@@ -594,7 +663,8 @@ def cmd_route_batch(args):
         result = route_batch(tasks, args.tokens, config, args.log,
                              dry_run=args.dry_run,
                              input_tokens=args.input_tokens,
-                             output_tokens=args.output_tokens)
+                             output_tokens=args.output_tokens,
+                             cached_input_tokens=args.cached_input_tokens)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -732,9 +802,15 @@ def cmd_models(args):
     for key, model in config["models"].items():
         window = model.get("context_window_tokens")
         window_note = f", {window} token context" if window else ""
+        cached_price = model.get("price_per_1m_cached_input_usd")
+        cached_note = (
+            f", ${cached_price}/1M cached input"
+            if cached_price is not None else ""
+        )
         print(
             f"{key}: {model['name']} "
-            f"(${model['price_per_1m_input_usd']}/1M input, "
+            f"(${model['price_per_1m_input_usd']}/1M input"
+            f"{cached_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
             f"{window_note})"
         )
@@ -758,6 +834,10 @@ def main(argv=None):
     p_route.add_argument("--output-tokens", type=int, default=None,
                          help="Expected output tokens; use with "
                               "--input-tokens instead of --tokens")
+    p_route.add_argument("--cached-input-tokens", type=int, default=None,
+                         help="Of the input tokens, how many are served "
+                              "from the prompt cache (needs "
+                              "--input-tokens)")
     p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
@@ -785,6 +865,10 @@ def main(argv=None):
     p_batch.add_argument("--output-tokens", type=int, default=None,
                          help="Expected output tokens per task; use with "
                               "--input-tokens instead of --tokens")
+    p_batch.add_argument("--cached-input-tokens", type=int, default=None,
+                         help="Of the input tokens per task, how many "
+                              "are served from the prompt cache "
+                              "(needs --input-tokens)")
     p_batch.add_argument("--dry-run", action="store_true",
                          help="Print the routing decisions without logging them")
     p_batch.add_argument("--config", default=DEFAULT_CONFIG)
