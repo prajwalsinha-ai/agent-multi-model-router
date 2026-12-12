@@ -16,6 +16,8 @@ Usage:
     python3 router.py route --task "review the guide" \
         --input-tokens 80000 --cached-input-tokens 64000 \
         --output-tokens 4000
+    python3 router.py route --task "translate the changelog" \
+        --tokens 2000 --batch-api
     python3 router.py route-batch --file tasks.txt [--tokens 2000]
     python3 router.py route --task "fix the typo in README" --json
     python3 router.py stats [--config router.json] [--log router-log.jsonl] [--json]
@@ -102,6 +104,11 @@ def default_config():
         # any single request bigger than that. 0 means "unknown", so
         # an uncounted request is never refused by the cap.
         "max_tokens_per_request": None,
+        # Async batch APIs (OpenAI, Anthropic, Google) bill about
+        # half the synchronous rate in exchange for results later;
+        # some providers discount less, so this is configurable.
+        # Set to null or 0 for no batch discount.
+        "batch_api_discount_percent": 50,
     }
 
 
@@ -142,6 +149,16 @@ def validate_config(config):
         not isinstance(budget, (int, float)) or budget <= 0
     ):
         raise ValueError("monthly_budget_usd must be a positive number")
+    discount = config.get("batch_api_discount_percent", 50)
+    if discount is not None and (
+        isinstance(discount, bool)
+        or not isinstance(discount, (int, float))
+        or discount < 0 or discount >= 100
+    ):
+        raise ValueError(
+            "batch_api_discount_percent must be a number from 0 "
+            "to under 100"
+        )
     cap = config.get("max_tokens_per_request")
     if cap is not None and (
         isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0
@@ -253,8 +270,16 @@ def escalate_for_context(model_key, tokens, config):
     )
 
 
+def batch_discount_percent(config):
+    """Configured batch-API discount; missing means the usual 50%,
+    null means the provider gives no batch discount."""
+    discount = config.get("batch_api_discount_percent", 50)
+    return 0 if discount is None else discount
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
-                  output_tokens=None, cached_input_tokens=None):
+                  output_tokens=None, cached_input_tokens=None,
+                  batch_api=False):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -262,9 +287,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     at price_per_1m_cached_input_usd when declared, else at a tenth
     of the input rate: cache reads bill around 0.1x input at the
     major providers, so pricing a mostly-cached prompt at the full
-    input rate overstates its cost several times over. Returns 0.0
-    when tokens is unknown; the estimate is a planning aid, not a
-    bill."""
+    input rate overstates its cost several times over. With
+    batch_api, the whole estimate (cached part included: the
+    discounts stack) is cut by batch_api_discount_percent, 50 by
+    default, because async batch lanes bill about half the
+    synchronous rate. Returns 0.0 when tokens is unknown; the
+    estimate is a planning aid, not a bill."""
     if not tokens:
         return 0.0
     entry = config["models"][model]
@@ -276,19 +304,21 @@ def estimate_cost(model, tokens, config, input_tokens=None,
             "price_per_1m_cached_input_usd",
             0.1 * entry["price_per_1m_input_usd"],
         )
-        return round(
+        cost = (
             (in_tokens - cached) / 1_000_000
             * entry["price_per_1m_input_usd"]
             + cached / 1_000_000 * cached_price
-            + out_tokens / 1_000_000 * entry["price_per_1m_output_usd"],
-            6,
+            + out_tokens / 1_000_000 * entry["price_per_1m_output_usd"]
         )
-    half = tokens / 2
-    return round(
-        half / 1_000_000 * entry["price_per_1m_input_usd"]
-        + half / 1_000_000 * entry["price_per_1m_output_usd"],
-        6,
-    )
+    else:
+        half = tokens / 2
+        cost = (
+            half / 1_000_000 * entry["price_per_1m_input_usd"]
+            + half / 1_000_000 * entry["price_per_1m_output_usd"]
+        )
+    if batch_api:
+        cost *= 1 - batch_discount_percent(config) / 100
+    return round(cost, 6)
 
 
 def month_spent(records, now=None):
@@ -311,7 +341,7 @@ def month_spent(records, now=None):
 
 def route(task, tokens, config, log_path, override=None, dry_run=False,
           input_tokens=None, output_tokens=None,
-          cached_input_tokens=None):
+          cached_input_tokens=None, batch_api=False):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -354,6 +384,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     log records it as "cached_input_tokens". Cached tokens still
     count toward the token cap and the context window: the model
     still holds them, they are just billed cheaper.
+    batch_api: the task will run on the provider's async batch
+    lane instead of synchronously, so its cost is cut by
+    batch_api_discount_percent (50 by default; see estimate_cost).
+    The always-strong baseline gets the same discount, so
+    saved_vs_strong_usd still isolates the routing saving. The log
+    records "batch_api" and the discount used. Batch work can wait
+    hours for results, so this is a pricing choice the caller
+    makes, never one the router makes for them.
     """
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -407,10 +445,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     model = config["models"][model_key]
     cost = estimate_cost(model_key, tokens, config,
                          input_tokens, output_tokens,
-                         cached_input_tokens)
+                         cached_input_tokens, batch_api=batch_api)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
-                                cached_input_tokens)
+                                cached_input_tokens,
+                                batch_api=batch_api)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -446,6 +485,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["output_tokens"] = output_tokens or 0
     if cached_input_tokens is not None:
         record["cached_input_tokens"] = cached_input_tokens
+    if batch_api:
+        record["batch_api"] = True
+        record["batch_discount_percent"] = batch_discount_percent(config)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -477,14 +519,15 @@ def read_task_file(path):
 
 def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 input_tokens=None, output_tokens=None,
-                cached_input_tokens=None):
+                cached_input_tokens=None, batch_api=False):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
     apply per task. A task refused by a cap is recorded as failed and
     the batch continues with the rest; refused tasks are never logged.
     A token split (--input-tokens/--output-tokens) applies to every
-    task, like --tokens does. Mixing --tokens with a split is refused
+    task, like --tokens does, and so does batch_api. Mixing
+    --tokens with a split is refused
     up front, before any task is routed, and so is a cached count
     without an input count or past it.
     Returns {"routed": [records], "failed": [(task, error), ...]}.
@@ -509,7 +552,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             record = route(task, tokens, config, log_path, dry_run=dry_run,
                            input_tokens=input_tokens,
                            output_tokens=output_tokens,
-                           cached_input_tokens=cached_input_tokens)
+                           cached_input_tokens=cached_input_tokens,
+                           batch_api=batch_api)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -591,6 +635,9 @@ def summarise(records):
         "by_week": by_week,
         "estimated_spent_usd": round(spent, 4),
         "estimated_saved_vs_all_strong_usd": round(saved, 4),
+        "batch_api_tasks": sum(
+            1 for r in records if r.get("batch_api")
+        ),
     }
 
 
@@ -601,7 +648,8 @@ def cmd_route(args):
                        override=args.override, dry_run=args.dry_run,
                        input_tokens=args.input_tokens,
                        output_tokens=args.output_tokens,
-                       cached_input_tokens=args.cached_input_tokens)
+                       cached_input_tokens=args.cached_input_tokens,
+                       batch_api=args.batch_api)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -637,6 +685,11 @@ def cmd_route(args):
             f"tokens: {record['input_tokens']} in{cached_note} / "
             f"{record['output_tokens']} out"
         )
+    if record.get("batch_api"):
+        print(
+            "batch API: async lane, "
+            f"{record['batch_discount_percent']:g}% discount applied"
+        )
     if args.tokens or "input_tokens" in record:
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
@@ -664,7 +717,8 @@ def cmd_route_batch(args):
                              dry_run=args.dry_run,
                              input_tokens=args.input_tokens,
                              output_tokens=args.output_tokens,
-                             cached_input_tokens=args.cached_input_tokens)
+                             cached_input_tokens=args.cached_input_tokens,
+                             batch_api=args.batch_api)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -737,6 +791,8 @@ def cmd_stats(args):
     cap = config.get("max_tokens_per_request")
     if cap:
         print(f"per-request token cap: {cap} tokens")
+    if summary.get("batch_api_tasks"):
+        print(f"batch API tasks: {summary['batch_api_tasks']}")
     if summary["by_week"]:
         print("weekly breakdown:")
         for week in sorted(summary["by_week"]):
@@ -838,6 +894,10 @@ def main(argv=None):
                          help="Of the input tokens, how many are served "
                               "from the prompt cache (needs "
                               "--input-tokens)")
+    p_route.add_argument("--batch-api", action="store_true",
+                         help="Price this task at the async batch-API "
+                              "rate (batch_api_discount_percent off, "
+                              "50%% by default)")
     p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
@@ -869,6 +929,10 @@ def main(argv=None):
                          help="Of the input tokens per task, how many "
                               "are served from the prompt cache "
                               "(needs --input-tokens)")
+    p_batch.add_argument("--batch-api", action="store_true",
+                         help="Price every task at the async batch-API "
+                              "rate (batch_api_discount_percent off, "
+                              "50%% by default)")
     p_batch.add_argument("--dry-run", action="store_true",
                          help="Print the routing decisions without logging them")
     p_batch.add_argument("--config", default=DEFAULT_CONFIG)
