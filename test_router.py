@@ -1372,3 +1372,74 @@ def test_cli_cache_write_and_models_price(tmp_path):
     assert "estimated cost: $0.0111" in out.stdout
     out = _cli(tmp_path, "models")
     assert "$0.3125/1M cache write" in out.stdout
+
+
+def test_estimate_cost_reasoning_billed_at_output_rate(config):
+    # Cheap: 2k in x $0.25 + (1k visible + 4k reasoning) out x $1.25.
+    assert router.estimate_cost(
+        "cheap", 7_000, config, input_tokens=2_000,
+        output_tokens=1_000, reasoning_tokens=4_000) == 0.00675
+    # Batch discount stacks on reasoning too.
+    assert router.estimate_cost(
+        "cheap", 7_000, config, input_tokens=2_000,
+        output_tokens=1_000, reasoning_tokens=4_000,
+        batch_api=True) == 0.003375
+
+
+def test_route_with_reasoning_logs_and_prices_it(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), input_tokens=2_000,
+                          output_tokens=1_000, reasoning_tokens=4_000)
+    assert record["reasoning_tokens"] == 4_000
+    assert record["tokens"] == 7_000
+    assert record["estimated_cost_usd"] == 0.00675
+    # Strong: 2k x $3 + 5k x $15 = $0.081.
+    assert record["saved_vs_strong_usd"] == 0.07425
+    assert router.read_log(str(log))[0]["reasoning_tokens"] == 4_000
+
+
+def test_reasoning_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="needs --output-tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000, reasoning_tokens=500)
+    with pytest.raises(ValueError, match="must not be negative"):
+        router.route("fix the typo", 0, config, str(log),
+                     output_tokens=100, reasoning_tokens=-1)
+    assert router.read_log(str(log)) == []
+
+
+def test_reasoning_counts_toward_token_cap(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    config["max_tokens_per_request"] = 5_000
+    with pytest.raises(ValueError, match="token cap exceeded"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=2_000, output_tokens=1_000,
+                     reasoning_tokens=4_000)
+
+
+def test_route_batch_with_reasoning(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README"], 0, config, str(log),
+        input_tokens=2_000, output_tokens=1_000,
+        reasoning_tokens=4_000)
+    assert result["failed"] == []
+    assert result["routed"][0]["estimated_cost_usd"] == 0.00675
+    with pytest.raises(ValueError, match="reasoning-tokens"):
+        router.route_batch(["fix the typo"], 0, config, str(log),
+                           reasoning_tokens=10)
+
+
+def test_cli_reasoning_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README",
+               "--input-tokens", "2000", "--output-tokens", "1000",
+               "--reasoning-tokens", "4000", "--log", str(log))
+    assert out.returncode == 0
+    assert "tokens: 2000 in / 1000 out + 4000 reasoning" in out.stdout
+    assert "estimated cost: $0.0067" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "reasoning tokens: 4000" in out.stdout
