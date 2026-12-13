@@ -98,6 +98,12 @@ def default_config():
                 "price_per_1m_output_usd": 15.00,
                 "price_per_1m_cached_input_usd": 0.30,
                 "price_per_1m_cache_write_input_usd": 3.75,
+                # Long-context cliff: past this many input tokens
+                # the whole request re-rates (see
+                # long_context_rates). Delete for flat pricing.
+                "long_context_threshold_tokens": 200000,
+                "long_context_input_multiplier": 2.0,
+                "long_context_output_multiplier": 1.5,
             },
         },
         "default_model": "cheap",
@@ -157,6 +163,27 @@ def validate_config(config):
                 raise ValueError(
                     f"model '{key}' {field} must be "
                     "a non-negative number"
+                )
+        threshold = model.get("long_context_threshold_tokens")
+        if threshold is not None and (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, int)
+            or threshold <= 0
+        ):
+            raise ValueError(
+                f"model '{key}' long_context_threshold_tokens must "
+                "be a positive whole number"
+            )
+        for field in ("long_context_input_multiplier",
+                      "long_context_output_multiplier"):
+            multiplier = model.get(field)
+            if multiplier is not None and (
+                isinstance(multiplier, bool)
+                or not isinstance(multiplier, (int, float))
+                or multiplier <= 0
+            ):
+                raise ValueError(
+                    f"model '{key}' {field} must be a positive number"
                 )
         window = model.get("context_window_tokens")
         if window is not None and (
@@ -380,6 +407,31 @@ def web_search_cost(config, web_searches):
     return round(web_searches / 1000 * price, 6)
 
 
+def long_context_rates(entry, input_tokens):
+    """(input, output) multipliers when a request crosses the
+    model's long-context threshold, else None.
+
+    Several providers re-rate the whole request once the prompt
+    passes a size line far below the context window: Gemini Pro
+    and Grok double input (1.5x or 2x output) past 200k prompt
+    tokens, OpenAI does the same past 272k input tokens, and the
+    higher rate covers every token, not just the ones past the
+    line, so a prompt 1% over can cost twice a prompt 1% under.
+    Other models price flat across the full window; leave the
+    threshold out for those. Multipliers default to the common
+    2x input / 1.5x output when a threshold is declared alone.
+    """
+    threshold = entry.get("long_context_threshold_tokens")
+    if not threshold or not input_tokens or input_tokens <= threshold:
+        return None
+    input_multiplier = entry.get("long_context_input_multiplier")
+    output_multiplier = entry.get("long_context_output_multiplier")
+    return (
+        2.0 if input_multiplier is None else input_multiplier,
+        1.5 if output_multiplier is None else output_multiplier,
+    )
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None, cached_input_tokens=None,
                   batch_api=False, cache_write_input_tokens=None,
@@ -417,7 +469,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the fee is per search, not per token, so neither lane changes
     it, and it is owed even when the token count is unknown. The
     retrieved content still bills as input tokens, so count it in
-    input_tokens as well. Returns 0.0 when tokens is unknown and
+    input_tokens as well. A model declaring
+    long_context_threshold_tokens re-rates the whole request when
+    the input passes it (see long_context_rates): every input-side
+    rate, cached reads and writes included, takes the input
+    multiplier and output plus reasoning take the output one,
+    before the batch and service-tier adjustments. Without a
+    split the assumed half of tokens is the input judged against
+    the threshold. Returns 0.0 when tokens is unknown and
     no searches are given; the estimate is a planning aid, not a
     bill."""
     if not tokens:
@@ -436,20 +495,27 @@ def estimate_cost(model, tokens, config, input_tokens=None,
             "price_per_1m_cache_write_input_usd",
             1.25 * entry["price_per_1m_input_usd"],
         )
-        cost = (
+        input_cost = (
             (in_tokens - cached - cache_write) / 1_000_000
             * entry["price_per_1m_input_usd"]
             + cached / 1_000_000 * cached_price
             + cache_write / 1_000_000 * cache_write_price
-            + (out_tokens + (reasoning_tokens or 0)) / 1_000_000
+        )
+        output_cost = (
+            (out_tokens + (reasoning_tokens or 0)) / 1_000_000
             * entry["price_per_1m_output_usd"]
         )
+        effective_input = in_tokens
     else:
         half = tokens / 2
-        cost = (
-            half / 1_000_000 * entry["price_per_1m_input_usd"]
-            + half / 1_000_000 * entry["price_per_1m_output_usd"]
-        )
+        input_cost = half / 1_000_000 * entry["price_per_1m_input_usd"]
+        output_cost = half / 1_000_000 * entry["price_per_1m_output_usd"]
+        effective_input = half
+    rates = long_context_rates(entry, effective_input)
+    if rates is not None:
+        input_cost *= rates[0]
+        output_cost *= rates[1]
+    cost = input_cost + output_cost
     if batch_api:
         cost *= 1 - batch_discount_percent(config) / 100
     if service_tier is not None:
@@ -557,6 +623,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     the fee counts toward the monthly budget even when the token
     count is unknown. The log records "web_searches" and
     "web_search_cost_usd".
+    A chosen model with a long_context_threshold_tokens the input
+    passes re-rates the whole request (see long_context_rates);
+    the always-strong baseline is judged against the strong
+    model's own threshold, so a flat-priced cheap tier can save
+    more than the headline rates suggest. The log records
+    "long_context" with the threshold and multipliers used.
     """
     service_tier = normalise_service_tier(service_tier)
     if batch_api and service_tier not in (None, "standard"):
@@ -708,6 +780,17 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["service_tier_multiplier"] = service_tier_multiplier(
             config, service_tier
         )
+    effective_input = (
+        input_tokens if input_tokens is not None else tokens / 2
+    )
+    rates = long_context_rates(model, effective_input)
+    if rates is not None:
+        record["long_context"] = True
+        record["long_context_threshold_tokens"] = model[
+            "long_context_threshold_tokens"
+        ]
+        record["long_context_input_multiplier"] = rates[0]
+        record["long_context_output_multiplier"] = rates[1]
     if web_searches is not None:
         record["web_searches"] = web_searches
         record["web_search_cost_usd"] = web_search_cost(
@@ -898,6 +981,9 @@ def summarise(records):
         "reasoning_tokens": sum(
             r.get("reasoning_tokens", 0) for r in records
         ),
+        "long_context_tasks": sum(
+            1 for r in records if r.get("long_context")
+        ),
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
@@ -982,6 +1068,14 @@ def cmd_route(args):
         print(
             f"service tier: {record['service_tier']} "
             f"({record['service_tier_multiplier']:g}x standard rate)"
+        )
+    if record.get("long_context"):
+        print(
+            "long context: input past "
+            f"{record['long_context_threshold_tokens']} tokens, "
+            "whole request re-rated at "
+            f"{record['long_context_input_multiplier']:g}x input / "
+            f"{record['long_context_output_multiplier']:g}x output"
         )
     if record.get("web_searches"):
         print(
@@ -1096,6 +1190,8 @@ def cmd_stats(args):
         print(f"per-request token cap: {cap} tokens")
     if summary.get("reasoning_tokens"):
         print(f"reasoning tokens: {summary['reasoning_tokens']}")
+    if summary.get("long_context_tasks"):
+        print(f"long-context tasks: {summary['long_context_tasks']}")
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
     if summary.get("web_searches"):
@@ -1184,12 +1280,19 @@ def cmd_models(args):
             f", ${write_price}/1M cache write"
             if write_price is not None else ""
         )
+        threshold = model.get("long_context_threshold_tokens")
+        rates = long_context_rates(model, (threshold or 0) + 1)
+        long_note = (
+            f", long context over {threshold} input tokens at "
+            f"{rates[0]:g}x input / {rates[1]:g}x output"
+            if threshold else ""
+        )
         print(
             f"{key}: {model['name']} "
             f"(${model['price_per_1m_input_usd']}/1M input"
             f"{cached_note}{write_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
-            f"{window_note})"
+            f"{window_note}{long_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
     return 0
