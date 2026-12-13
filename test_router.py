@@ -1443,3 +1443,94 @@ def test_cli_reasoning_and_stats(tmp_path):
     assert "estimated cost: $0.0067" in out.stdout
     out = _cli(tmp_path, "stats", "--log", str(log))
     assert "reasoning tokens: 4000" in out.stdout
+
+
+def test_estimate_cost_service_tier_multipliers(config):
+    # Cheap at 2000 tokens is $0.0015 standard (see batch tests).
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="flex") == 0.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="standard") == 0.0015
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority") == 0.003
+    # Provider spellings collapse to the same tier.
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="fast") == 0.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="default") == 0.0015
+    # A provider that charges 1.75x for priority can say so.
+    config["service_tier_multipliers"] = {"priority": 1.75}
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority") == 0.002625
+    # Tiers not declared in config keep the usual multiplier.
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="flex") == 0.00075
+
+
+def test_route_service_tier_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), service_tier="fast")
+    assert record["service_tier"] == "priority"
+    assert record["service_tier_multiplier"] == 2.0
+    assert record["estimated_cost_usd"] == 0.003
+    # Strong baseline at the same tier: $0.018 standard, so $0.036.
+    assert record["saved_vs_strong_usd"] == 0.033
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "service_tier" not in plain
+
+
+def test_service_tier_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="service_tier must be"):
+        router.route("fix the typo", 2000, config, str(log),
+                     service_tier="turbo")
+    # Batch is its own lane; flex already bills at batch rates.
+    with pytest.raises(ValueError, match="cannot combine"):
+        router.route("fix the typo", 2000, config, str(log),
+                     batch_api=True, service_tier="flex")
+    with pytest.raises(ValueError, match="cannot combine"):
+        router.route("fix the typo", 2000, config, str(log),
+                     batch_api=True, service_tier="priority")
+    assert router.read_log(str(log)) == []
+
+
+def test_service_tier_config_validation(config):
+    for bad in ({"priority": 0}, {"priority": -1},
+                {"priority": "2"}, {"turbo": 3}, {}, "fast"):
+        config["service_tier_multipliers"] = bad
+        with pytest.raises(ValueError, match="service_tier"):
+            router.validate_config(config)
+
+
+def test_route_batch_service_tier_and_stats(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README", "translate the changelog"],
+        2000, config, str(log), service_tier="flex")
+    assert result["failed"] == []
+    assert all(r["service_tier"] == "flex" for r in result["routed"])
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["by_service_tier"] == {"flex": 2}
+    assert router.summarise([])["by_service_tier"] == {}
+    with pytest.raises(ValueError, match="cannot combine"):
+        router.route_batch(["fix the typo"], 2000, config, str(log),
+                           batch_api=True, service_tier="priority")
+
+
+def test_cli_service_tier_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--service-tier", "priority", "--log", str(log))
+    assert out.returncode == 0
+    assert "service tier: priority (2x standard rate)" in out.stdout
+    assert "estimated cost: $0.0030" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "service tiers: priority 1" in out.stdout
+    out = _cli(tmp_path, "route", "--task", "fix the typo",
+               "--tokens", "2000", "--batch-api",
+               "--service-tier", "flex", "--log", str(log))
+    assert out.returncode == 1
+    assert "cannot combine" in out.stderr
