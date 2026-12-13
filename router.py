@@ -18,6 +18,8 @@ Usage:
         --output-tokens 4000
     python3 router.py route --task "translate the changelog" \
         --tokens 2000 --batch-api
+    python3 router.py route --task "fix the typo in README" \
+        --tokens 2000 --service-tier priority
     python3 router.py route --task "fix the typo in the README" \
         --input-tokens 80000 --cached-input-tokens 64000 \
         --cache-write-input-tokens 8000 --output-tokens 4000
@@ -115,6 +117,15 @@ def default_config():
         # some providers discount less, so this is configurable.
         # Set to null or 0 for no batch discount.
         "batch_api_discount_percent": 50,
+        # Service tiers price the same model by speed: flex runs
+        # slower at about half the standard rate, priority (now
+        # also called fast) runs faster at about double. Providers
+        # vary by model, so the multipliers are configurable.
+        "service_tier_multipliers": {
+            "flex": 0.5,
+            "standard": 1.0,
+            "priority": 2.0,
+        },
     }
 
 
@@ -167,6 +178,28 @@ def validate_config(config):
             "batch_api_discount_percent must be a number from 0 "
             "to under 100"
         )
+    tiers = config.get("service_tier_multipliers")
+    if tiers is not None:
+        if not isinstance(tiers, dict) or not tiers:
+            raise ValueError(
+                "service_tier_multipliers must be a non-empty object"
+            )
+        for tier, multiplier in tiers.items():
+            if tier not in SERVICE_TIERS:
+                raise ValueError(
+                    f"unknown service tier in "
+                    f"service_tier_multipliers: {tier!r} "
+                    f"(use {', '.join(SERVICE_TIERS)})"
+                )
+            if (
+                isinstance(multiplier, bool)
+                or not isinstance(multiplier, (int, float))
+                or multiplier <= 0
+            ):
+                raise ValueError(
+                    f"service_tier_multipliers[{tier!r}] must be "
+                    "a positive number"
+                )
     cap = config.get("max_tokens_per_request")
     if cap is not None and (
         isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0
@@ -285,10 +318,45 @@ def batch_discount_percent(config):
     return 0 if discount is None else discount
 
 
+SERVICE_TIERS = ("flex", "standard", "priority")
+SERVICE_TIER_ALIASES = {"fast": "priority", "default": "standard"}
+DEFAULT_SERVICE_TIER_MULTIPLIERS = {
+    "flex": 0.5,
+    "standard": 1.0,
+    "priority": 2.0,
+}
+
+
+def normalise_service_tier(service_tier):
+    """Canonical tier name, or None. Providers spell the same tiers
+    differently (priority is now fast at OpenAI, standard is often
+    default), so aliases collapse to one name in the log."""
+    if service_tier is None:
+        return None
+    tier = SERVICE_TIER_ALIASES.get(
+        str(service_tier).lower(), str(service_tier).lower()
+    )
+    if tier not in SERVICE_TIERS:
+        raise ValueError(
+            "service_tier must be 'flex', 'standard' or 'priority'"
+        )
+    return tier
+
+
+def service_tier_multiplier(config, service_tier):
+    tier = normalise_service_tier(service_tier)
+    if tier is None:
+        return 1.0
+    multipliers = config.get("service_tier_multipliers") or {}
+    return multipliers.get(
+        tier, DEFAULT_SERVICE_TIER_MULTIPLIERS[tier]
+    )
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None, cached_input_tokens=None,
                   batch_api=False, cache_write_input_tokens=None,
-                  reasoning_tokens=None):
+                  reasoning_tokens=None, service_tier=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -312,8 +380,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     batch_api, the whole estimate (cached part included: the
     discounts stack) is cut by batch_api_discount_percent, 50 by
     default, because async batch lanes bill about half the
-    synchronous rate. Returns 0.0 when tokens is unknown; the
-    estimate is a planning aid, not a bill."""
+    synchronous rate. service_tier multiplies the whole estimate
+    (cached and reasoning parts included, as providers apply the
+    tier to every rate): flex is about 0.5x standard and priority
+    about 2x, set per provider in service_tier_multipliers.
+    Returns 0.0 when tokens is unknown; the estimate is a planning
+    aid, not a bill."""
     if not tokens:
         return 0.0
     entry = config["models"][model]
@@ -346,6 +418,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         )
     if batch_api:
         cost *= 1 - batch_discount_percent(config) / 100
+    if service_tier is not None:
+        cost *= service_tier_multiplier(config, service_tier)
     return round(cost, 6)
 
 
@@ -370,7 +444,8 @@ def month_spent(records, now=None):
 def route(task, tokens, config, log_path, override=None, dry_run=False,
           input_tokens=None, output_tokens=None,
           cached_input_tokens=None, batch_api=False,
-          cache_write_input_tokens=None, reasoning_tokens=None):
+          cache_write_input_tokens=None, reasoning_tokens=None,
+          service_tier=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -433,7 +508,21 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     records "batch_api" and the discount used. Batch work can wait
     hours for results, so this is a pricing choice the caller
     makes, never one the router makes for them.
+    service_tier: flex, standard or priority (fast and default are
+    accepted aliases), pricing the same model by speed at the
+    service_tier_multipliers rate (0.5x, 1x, 2x by default). The
+    always-strong baseline uses the same tier, so the saving still
+    isolates routing. It cannot combine with batch_api: batch is
+    its own async lane, flex already bills at batch rates, and
+    priority is a synchronous tier. The log records
+    "service_tier" and the multiplier used.
     """
+    service_tier = normalise_service_tier(service_tier)
+    if batch_api and service_tier not in (None, "standard"):
+        raise ValueError(
+            "--service-tier cannot combine with --batch-api: batch "
+            "is its own lane and flex already bills at batch rates"
+        )
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
     if override == "medium" and "medium" not in config.get("models", {}):
@@ -513,14 +602,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          input_tokens, output_tokens,
                          cached_input_tokens, batch_api=batch_api,
                          cache_write_input_tokens=cache_write_input_tokens,
-                         reasoning_tokens=reasoning_tokens)
+                         reasoning_tokens=reasoning_tokens,
+                         service_tier=service_tier)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
                                 batch_api=batch_api,
                                 cache_write_input_tokens=(
                                     cache_write_input_tokens),
-                                reasoning_tokens=reasoning_tokens)
+                                reasoning_tokens=reasoning_tokens,
+                                service_tier=service_tier)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -563,6 +654,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     if batch_api:
         record["batch_api"] = True
         record["batch_discount_percent"] = batch_discount_percent(config)
+    if service_tier is not None:
+        record["service_tier"] = service_tier
+        record["service_tier_multiplier"] = service_tier_multiplier(
+            config, service_tier
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -595,7 +691,8 @@ def read_task_file(path):
 def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 input_tokens=None, output_tokens=None,
                 cached_input_tokens=None, batch_api=False,
-                cache_write_input_tokens=None, reasoning_tokens=None):
+                cache_write_input_tokens=None, reasoning_tokens=None,
+                service_tier=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -630,6 +727,12 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--cache-write-input-tokens needs --input-tokens and, "
             "with --cached-input-tokens, cannot pass it"
         )
+    service_tier = normalise_service_tier(service_tier)
+    if batch_api and service_tier not in (None, "standard"):
+        raise ValueError(
+            "--service-tier cannot combine with --batch-api: batch "
+            "is its own lane and flex already bills at batch rates"
+        )
     if reasoning_tokens is not None and (
         output_tokens is None or reasoning_tokens < 0
     ):
@@ -648,7 +751,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            batch_api=batch_api,
                            cache_write_input_tokens=(
                                cache_write_input_tokens),
-                           reasoning_tokens=reasoning_tokens)
+                           reasoning_tokens=reasoning_tokens,
+                           service_tier=service_tier)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -736,6 +840,13 @@ def summarise(records):
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
+        "by_service_tier": {
+            tier: sum(
+                1 for r in records if r.get("service_tier") == tier
+            )
+            for tier in SERVICE_TIERS
+            if any(r.get("service_tier") == tier for r in records)
+        },
     }
 
 
@@ -750,7 +861,8 @@ def cmd_route(args):
                        batch_api=args.batch_api,
                        cache_write_input_tokens=(
                            args.cache_write_input_tokens),
-                       reasoning_tokens=args.reasoning_tokens)
+                       reasoning_tokens=args.reasoning_tokens,
+                       service_tier=args.service_tier)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -798,6 +910,11 @@ def cmd_route(args):
             "batch API: async lane, "
             f"{record['batch_discount_percent']:g}% discount applied"
         )
+    if record.get("service_tier"):
+        print(
+            f"service tier: {record['service_tier']} "
+            f"({record['service_tier_multiplier']:g}x standard rate)"
+        )
     if args.tokens or "input_tokens" in record:
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
@@ -829,7 +946,8 @@ def cmd_route_batch(args):
                              batch_api=args.batch_api,
                              cache_write_input_tokens=(
                                  args.cache_write_input_tokens),
-                             reasoning_tokens=args.reasoning_tokens)
+                             reasoning_tokens=args.reasoning_tokens,
+                             service_tier=args.service_tier)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -906,6 +1024,12 @@ def cmd_stats(args):
         print(f"reasoning tokens: {summary['reasoning_tokens']}")
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
+    if summary.get("by_service_tier"):
+        tiers = ", ".join(
+            f"{tier} {count}"
+            for tier, count in summary["by_service_tier"].items()
+        )
+        print(f"service tiers: {tiers}")
     if summary["by_week"]:
         print("weekly breakdown:")
         for week in sorted(summary["by_week"]):
@@ -1026,6 +1150,13 @@ def main(argv=None):
                          help="Price this task at the async batch-API "
                               "rate (batch_api_discount_percent off, "
                               "50%% by default)")
+    p_route.add_argument("--service-tier",
+                         choices=["flex", "standard", "priority",
+                                  "fast", "default"],
+                         default=None,
+                         help="Price by service tier: flex about "
+                              "half rate, priority (fast) about "
+                              "double; see service_tier_multipliers")
     p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
@@ -1071,6 +1202,13 @@ def main(argv=None):
                          help="Price every task at the async batch-API "
                               "rate (batch_api_discount_percent off, "
                               "50%% by default)")
+    p_batch.add_argument("--service-tier",
+                         choices=["flex", "standard", "priority",
+                                  "fast", "default"],
+                         default=None,
+                         help="Price every task by service tier: "
+                              "flex about half rate, priority "
+                              "(fast) about double")
     p_batch.add_argument("--dry-run", action="store_true",
                          help="Print the routing decisions without logging them")
     p_batch.add_argument("--config", default=DEFAULT_CONFIG)
