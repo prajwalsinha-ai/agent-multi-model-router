@@ -1534,3 +1534,100 @@ def test_cli_service_tier_and_stats(tmp_path):
                "--service-tier", "flex", "--log", str(log))
     assert out.returncode == 1
     assert "cannot combine" in out.stderr
+
+
+def test_estimate_cost_web_search_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 3 searches at the usual
+    # $10 per 1,000 add $0.03, dwarfing the token cost.
+    assert router.estimate_cost(
+        "cheap", 2000, config, web_searches=3) == 0.0315
+    # A provider charging $14 per 1,000 (Gemini grounding) can say so.
+    config["web_search_price_per_1k_usd"] = 14
+    assert router.estimate_cost(
+        "cheap", 2000, config, web_searches=3) == 0.0435
+    # Null or 0 means searches carry no per-call fee.
+    for free in (None, 0):
+        config["web_search_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config, web_searches=3) == 0.0015
+    # No price declared at all keeps the usual $10 rate.
+    del config["web_search_price_per_1k_usd"]
+    assert router.web_search_cost(config, 1000) == 10.0
+
+
+def test_web_search_fee_not_discounted_or_multiplied(config):
+    # The fee is per search, not per token: batch and priority
+    # change the token part only.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        web_searches=3) == 0.03075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        web_searches=3) == 0.033
+
+
+def test_route_web_searches_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), web_searches=3)
+    assert record["web_searches"] == 3
+    assert record["web_search_cost_usd"] == 0.03
+    assert record["estimated_cost_usd"] == 0.0315
+    # Strong baseline pays the same fee, so the saving is the
+    # plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "web_searches" not in plain
+
+
+def test_web_search_fee_with_unknown_tokens(tmp_path, config):
+    # Searches bill per call even when tokens are unknown, and
+    # the fee counts toward the monthly budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("research the changelog", 0, config,
+                          str(log), web_searches=5)
+    assert record["estimated_cost_usd"] == 0.05
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.04
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("research the changelog", 0, config,
+                     str(log), web_searches=5)
+
+
+def test_web_search_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "3", True):
+        with pytest.raises(ValueError, match="web_searches"):
+            router.route("fix the typo", 2000, config, str(log),
+                         web_searches=bad)
+        with pytest.raises(ValueError, match="web_searches"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), web_searches=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "10", True):
+        config["web_search_price_per_1k_usd"] = bad_price
+        with pytest.raises(ValueError, match="web_search_price"):
+            router.validate_config(config)
+
+
+def test_cli_web_searches_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--web-searches", "3", "--log", str(log))
+    assert out.returncode == 0
+    assert "web searches: 3 ($0.0300 in search fees)" in out.stdout
+    assert "estimated cost: $0.0315" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--web-searches", "2",
+               "--log", str(log))
+    assert out.returncode == 0
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "web searches: 5 ($0.0500 in search fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["web_searches"] == 5
+    assert summary["web_search_cost_usd"] == 0.05
+    assert router.summarise([])["web_searches"] == 0
