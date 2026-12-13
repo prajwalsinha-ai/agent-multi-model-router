@@ -287,7 +287,8 @@ def batch_discount_percent(config):
 
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None, cached_input_tokens=None,
-                  batch_api=False, cache_write_input_tokens=None):
+                  batch_api=False, cache_write_input_tokens=None,
+                  reasoning_tokens=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -304,7 +305,10 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     cache, which the declared price can express), so a first call
     that warms the cache costs more, not less, than no caching.
     Cached reads and cache writes are disjoint subsets of the
-    input. With
+    input. reasoning_tokens are hidden thinking tokens on top of
+    the visible output, billed at the output rate (providers charge
+    reasoning as output), so they are added to output_tokens here.
+    With
     batch_api, the whole estimate (cached part included: the
     discounts stack) is cut by batch_api_discount_percent, 50 by
     default, because async batch lanes bill about half the
@@ -331,7 +335,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
             * entry["price_per_1m_input_usd"]
             + cached / 1_000_000 * cached_price
             + cache_write / 1_000_000 * cache_write_price
-            + out_tokens / 1_000_000 * entry["price_per_1m_output_usd"]
+            + (out_tokens + (reasoning_tokens or 0)) / 1_000_000
+            * entry["price_per_1m_output_usd"]
         )
     else:
         half = tokens / 2
@@ -365,7 +370,7 @@ def month_spent(records, now=None):
 def route(task, tokens, config, log_path, override=None, dry_run=False,
           input_tokens=None, output_tokens=None,
           cached_input_tokens=None, batch_api=False,
-          cache_write_input_tokens=None):
+          cache_write_input_tokens=None, reasoning_tokens=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -414,6 +419,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     reads and writes together cannot pass the input, since a token
     is read from cache, written to it, or neither. The log records
     it as "cache_write_input_tokens".
+    reasoning_tokens: hidden thinking tokens beyond the visible
+    --output-tokens, billed at the output rate (see estimate_cost).
+    Needs --output-tokens so visible and hidden output are never
+    double-counted or confused; counts toward the token total, the
+    per-request cap and the context window. The log records it as
+    "reasoning_tokens".
     batch_api: the task will run on the provider's async batch
     lane instead of synchronously, so its cost is cut by
     batch_api_discount_percent (50 by default; see estimate_cost).
@@ -468,6 +479,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                 "cached_input_tokens plus cache_write_input_tokens "
                 "cannot pass input_tokens"
             )
+    if reasoning_tokens is not None:
+        if output_tokens is None:
+            raise ValueError(
+                "--reasoning-tokens needs --output-tokens: reasoning "
+                "tokens sit on top of the visible output"
+            )
+        if reasoning_tokens < 0:
+            raise ValueError("reasoning_tokens must not be negative")
+        tokens += reasoning_tokens
     cap = config.get("max_tokens_per_request")
     if cap and not dry_run and tokens and tokens > cap:
         raise ValueError(
@@ -492,13 +512,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cost = estimate_cost(model_key, tokens, config,
                          input_tokens, output_tokens,
                          cached_input_tokens, batch_api=batch_api,
-                         cache_write_input_tokens=cache_write_input_tokens)
+                         cache_write_input_tokens=cache_write_input_tokens,
+                         reasoning_tokens=reasoning_tokens)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
                                 batch_api=batch_api,
                                 cache_write_input_tokens=(
-                                    cache_write_input_tokens))
+                                    cache_write_input_tokens),
+                                reasoning_tokens=reasoning_tokens)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -536,6 +558,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["cached_input_tokens"] = cached_input_tokens
     if cache_write_input_tokens is not None:
         record["cache_write_input_tokens"] = cache_write_input_tokens
+    if reasoning_tokens is not None:
+        record["reasoning_tokens"] = reasoning_tokens
     if batch_api:
         record["batch_api"] = True
         record["batch_discount_percent"] = batch_discount_percent(config)
@@ -571,7 +595,7 @@ def read_task_file(path):
 def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 input_tokens=None, output_tokens=None,
                 cached_input_tokens=None, batch_api=False,
-                cache_write_input_tokens=None):
+                cache_write_input_tokens=None, reasoning_tokens=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -606,6 +630,13 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--cache-write-input-tokens needs --input-tokens and, "
             "with --cached-input-tokens, cannot pass it"
         )
+    if reasoning_tokens is not None and (
+        output_tokens is None or reasoning_tokens < 0
+    ):
+        raise ValueError(
+            "--reasoning-tokens needs --output-tokens and must not "
+            "be negative"
+        )
     routed = []
     failed = []
     for task in tasks:
@@ -616,7 +647,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            cached_input_tokens=cached_input_tokens,
                            batch_api=batch_api,
                            cache_write_input_tokens=(
-                               cache_write_input_tokens))
+                               cache_write_input_tokens),
+                           reasoning_tokens=reasoning_tokens)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -698,6 +730,9 @@ def summarise(records):
         "by_week": by_week,
         "estimated_spent_usd": round(spent, 4),
         "estimated_saved_vs_all_strong_usd": round(saved, 4),
+        "reasoning_tokens": sum(
+            r.get("reasoning_tokens", 0) for r in records
+        ),
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
@@ -714,7 +749,8 @@ def cmd_route(args):
                        cached_input_tokens=args.cached_input_tokens,
                        batch_api=args.batch_api,
                        cache_write_input_tokens=(
-                           args.cache_write_input_tokens))
+                           args.cache_write_input_tokens),
+                       reasoning_tokens=args.reasoning_tokens)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -749,9 +785,13 @@ def cmd_route(args):
             notes.append(
                 f"{record['cache_write_input_tokens']} cache write")
         cached_note = f" ({', '.join(notes)})" if notes else ""
+        reasoning_note = (
+            f" + {record['reasoning_tokens']} reasoning"
+            if "reasoning_tokens" in record else ""
+        )
         print(
             f"tokens: {record['input_tokens']} in{cached_note} / "
-            f"{record['output_tokens']} out"
+            f"{record['output_tokens']} out{reasoning_note}"
         )
     if record.get("batch_api"):
         print(
@@ -788,7 +828,8 @@ def cmd_route_batch(args):
                              cached_input_tokens=args.cached_input_tokens,
                              batch_api=args.batch_api,
                              cache_write_input_tokens=(
-                                 args.cache_write_input_tokens))
+                                 args.cache_write_input_tokens),
+                             reasoning_tokens=args.reasoning_tokens)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -861,6 +902,8 @@ def cmd_stats(args):
     cap = config.get("max_tokens_per_request")
     if cap:
         print(f"per-request token cap: {cap} tokens")
+    if summary.get("reasoning_tokens"):
+        print(f"reasoning tokens: {summary['reasoning_tokens']}")
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
     if summary["by_week"]:
@@ -974,6 +1017,11 @@ def main(argv=None):
                          help="Of the input tokens, how many this call "
                               "writes into the prompt cache (needs "
                               "--input-tokens)")
+    p_route.add_argument("--reasoning-tokens", type=int, default=None,
+                         help="Hidden thinking tokens on top of the "
+                              "visible --output-tokens, billed at "
+                              "the output rate (needs "
+                              "--output-tokens)")
     p_route.add_argument("--batch-api", action="store_true",
                          help="Price this task at the async batch-API "
                               "rate (batch_api_discount_percent off, "
@@ -1014,6 +1062,11 @@ def main(argv=None):
                          help="Of the input tokens per task, how many "
                               "each call writes into the prompt cache "
                               "(needs --input-tokens)")
+    p_batch.add_argument("--reasoning-tokens", type=int, default=None,
+                         help="Hidden thinking tokens per task on "
+                              "top of the visible --output-tokens, "
+                              "billed at the output rate (needs "
+                              "--output-tokens)")
     p_batch.add_argument("--batch-api", action="store_true",
                          help="Price every task at the async batch-API "
                               "rate (batch_api_discount_percent off, "
