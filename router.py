@@ -126,6 +126,12 @@ def default_config():
             "standard": 1.0,
             "priority": 2.0,
         },
+        # Hosted web search bills per call on top of tokens:
+        # OpenAI and Anthropic both list $10 per 1,000 searches
+        # (Gemini grounding is $14 after a free allowance), and
+        # the retrieved content then bills again as input tokens.
+        # Set to null or 0 if your searches are free.
+        "web_search_price_per_1k_usd": 10,
     }
 
 
@@ -200,6 +206,15 @@ def validate_config(config):
                     f"service_tier_multipliers[{tier!r}] must be "
                     "a positive number"
                 )
+    search_price = config.get("web_search_price_per_1k_usd", 10)
+    if search_price is not None and (
+        isinstance(search_price, bool)
+        or not isinstance(search_price, (int, float))
+        or search_price < 0
+    ):
+        raise ValueError(
+            "web_search_price_per_1k_usd must be a non-negative number"
+        )
     cap = config.get("max_tokens_per_request")
     if cap is not None and (
         isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0
@@ -353,10 +368,23 @@ def service_tier_multiplier(config, service_tier):
     )
 
 
+def web_search_cost(config, web_searches):
+    """Flat per-call fee for hosted web searches, in USD.
+
+    Missing price means the usual $10 per 1,000 searches; null
+    means the provider does not charge per search.
+    """
+    price = config.get("web_search_price_per_1k_usd", 10)
+    if not web_searches or not price:
+        return 0.0
+    return round(web_searches / 1000 * price, 6)
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None, cached_input_tokens=None,
                   batch_api=False, cache_write_input_tokens=None,
-                  reasoning_tokens=None, service_tier=None):
+                  reasoning_tokens=None, service_tier=None,
+                  web_searches=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -384,10 +412,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     (cached and reasoning parts included, as providers apply the
     tier to every rate): flex is about 0.5x standard and priority
     about 2x, set per provider in service_tier_multipliers.
-    Returns 0.0 when tokens is unknown; the estimate is a planning
-    aid, not a bill."""
+    web_searches adds the flat per-call search fee (see
+    web_search_cost) after the batch and service-tier adjustments:
+    the fee is per search, not per token, so neither lane changes
+    it, and it is owed even when the token count is unknown. The
+    retrieved content still bills as input tokens, so count it in
+    input_tokens as well. Returns 0.0 when tokens is unknown and
+    no searches are given; the estimate is a planning aid, not a
+    bill."""
     if not tokens:
-        return 0.0
+        return web_search_cost(config, web_searches)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -420,7 +454,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         cost *= 1 - batch_discount_percent(config) / 100
     if service_tier is not None:
         cost *= service_tier_multiplier(config, service_tier)
-    return round(cost, 6)
+    return round(cost + web_search_cost(config, web_searches), 6)
 
 
 def month_spent(records, now=None):
@@ -445,7 +479,7 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           input_tokens=None, output_tokens=None,
           cached_input_tokens=None, batch_api=False,
           cache_write_input_tokens=None, reasoning_tokens=None,
-          service_tier=None):
+          service_tier=None, web_searches=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -516,6 +550,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     its own async lane, flex already bills at batch rates, and
     priority is a synchronous tier. The log records
     "service_tier" and the multiplier used.
+    web_searches: how many hosted web searches the task will run,
+    priced at web_search_price_per_1k_usd ($10 per 1,000 by
+    default) on top of the token cost. The always-strong baseline
+    pays the same fee, so the saving still isolates routing, and
+    the fee counts toward the monthly budget even when the token
+    count is unknown. The log records "web_searches" and
+    "web_search_cost_usd".
     """
     service_tier = normalise_service_tier(service_tier)
     if batch_api and service_tier not in (None, "standard"):
@@ -523,6 +564,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "--service-tier cannot combine with --batch-api: batch "
             "is its own lane and flex already bills at batch rates"
         )
+    if web_searches is not None and (
+        isinstance(web_searches, bool)
+        or not isinstance(web_searches, int)
+        or web_searches < 0
+    ):
+        raise ValueError("web_searches must be a non-negative whole number")
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
     if override == "medium" and "medium" not in config.get("models", {}):
@@ -603,7 +650,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          cached_input_tokens, batch_api=batch_api,
                          cache_write_input_tokens=cache_write_input_tokens,
                          reasoning_tokens=reasoning_tokens,
-                         service_tier=service_tier)
+                         service_tier=service_tier,
+                         web_searches=web_searches)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -611,7 +659,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 cache_write_input_tokens=(
                                     cache_write_input_tokens),
                                 reasoning_tokens=reasoning_tokens,
-                                service_tier=service_tier)
+                                service_tier=service_tier,
+                                web_searches=web_searches)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -659,6 +708,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["service_tier_multiplier"] = service_tier_multiplier(
             config, service_tier
         )
+    if web_searches is not None:
+        record["web_searches"] = web_searches
+        record["web_search_cost_usd"] = web_search_cost(
+            config, web_searches
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -692,7 +746,7 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 input_tokens=None, output_tokens=None,
                 cached_input_tokens=None, batch_api=False,
                 cache_write_input_tokens=None, reasoning_tokens=None,
-                service_tier=None):
+                service_tier=None, web_searches=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -733,6 +787,12 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--service-tier cannot combine with --batch-api: batch "
             "is its own lane and flex already bills at batch rates"
         )
+    if web_searches is not None and (
+        isinstance(web_searches, bool)
+        or not isinstance(web_searches, int)
+        or web_searches < 0
+    ):
+        raise ValueError("web_searches must be a non-negative whole number")
     if reasoning_tokens is not None and (
         output_tokens is None or reasoning_tokens < 0
     ):
@@ -752,7 +812,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            cache_write_input_tokens=(
                                cache_write_input_tokens),
                            reasoning_tokens=reasoning_tokens,
-                           service_tier=service_tier)
+                           service_tier=service_tier,
+                           web_searches=web_searches)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -840,6 +901,12 @@ def summarise(records):
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
+        "web_searches": sum(
+            r.get("web_searches", 0) for r in records
+        ),
+        "web_search_cost_usd": round(sum(
+            r.get("web_search_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -862,7 +929,8 @@ def cmd_route(args):
                        cache_write_input_tokens=(
                            args.cache_write_input_tokens),
                        reasoning_tokens=args.reasoning_tokens,
-                       service_tier=args.service_tier)
+                       service_tier=args.service_tier,
+                       web_searches=args.web_searches)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -915,7 +983,12 @@ def cmd_route(args):
             f"service tier: {record['service_tier']} "
             f"({record['service_tier_multiplier']:g}x standard rate)"
         )
-    if args.tokens or "input_tokens" in record:
+    if record.get("web_searches"):
+        print(
+            f"web searches: {record['web_searches']} "
+            f"(${record['web_search_cost_usd']:.4f} in search fees)"
+        )
+    if args.tokens or "input_tokens" in record or record.get("web_searches"):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -947,7 +1020,8 @@ def cmd_route_batch(args):
                              cache_write_input_tokens=(
                                  args.cache_write_input_tokens),
                              reasoning_tokens=args.reasoning_tokens,
-                             service_tier=args.service_tier)
+                             service_tier=args.service_tier,
+                             web_searches=args.web_searches)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1024,6 +1098,11 @@ def cmd_stats(args):
         print(f"reasoning tokens: {summary['reasoning_tokens']}")
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
+    if summary.get("web_searches"):
+        print(
+            f"web searches: {summary['web_searches']} "
+            f"(${summary['web_search_cost_usd']:.4f} in search fees)"
+        )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
             f"{tier} {count}"
@@ -1157,6 +1236,11 @@ def main(argv=None):
                          help="Price by service tier: flex about "
                               "half rate, priority (fast) about "
                               "double; see service_tier_multipliers")
+    p_route.add_argument("--web-searches", type=int, default=None,
+                         help="Hosted web searches this task will run, "
+                              "priced per call on top of tokens "
+                              "(web_search_price_per_1k_usd, $10 per "
+                              "1,000 by default)")
     p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
@@ -1209,6 +1293,10 @@ def main(argv=None):
                          help="Price every task by service tier: "
                               "flex about half rate, priority "
                               "(fast) about double")
+    p_batch.add_argument("--web-searches", type=int, default=None,
+                         help="Hosted web searches per task, priced "
+                              "per call on top of tokens ($10 per "
+                              "1,000 by default)")
     p_batch.add_argument("--dry-run", action="store_true",
                          help="Print the routing decisions without logging them")
     p_batch.add_argument("--config", default=DEFAULT_CONFIG)
