@@ -249,6 +249,21 @@ estimated cost: $0.0030
 
 The multipliers are `service_tier_multipliers` in `router.json` (`flex` 0.5, `standard` 1.0, `priority` 2.0 by default; set 1.75 if that is what your provider charges for priority, and a tier you leave out keeps its usual multiplier). The tier multiplies every rate, cached input and reasoning included, and the always-strong baseline uses the same tier, so the saving still measures routing alone. A service tier cannot combine with `--batch-api`: batch is its own async lane, flex already bills at batch rates, and priority is synchronous. The log records `service_tier` and the multiplier used, `route-batch` takes the flag for every task in the file, and `stats` counts tasks per tier.
 
+### Web search fees
+
+Hosted web search bills per call on top of tokens: OpenAI and Anthropic both list $10 per 1,000 searches, Gemini grounding is $14 per 1,000 after a free monthly allowance, and the retrieved content then bills again as input tokens. For a small task the search fee can dwarf the token cost, so count the searches a task will run with `--web-searches`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --web-searches 3
+```
+
+```text
+web searches: 3 ($0.0300 in search fees)
+estimated cost: $0.0315
+```
+
+The rate is `web_search_price_per_1k_usd` in `router.json` (10 by default; set 14 for Gemini grounding, or `null`/`0` if your searches carry no per-call fee). The fee is flat per search, so the batch discount and service-tier multiplier change the token part only, and it is owed even when the token count is unknown, which also means it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone. Count the retrieved content in `--input-tokens` as well, since providers bill it as input. The log records `web_searches` and `web_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals searches and search fees.
+
 ## How routing works
 
 1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
@@ -329,7 +344,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-114 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount and service-tier pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+120 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
