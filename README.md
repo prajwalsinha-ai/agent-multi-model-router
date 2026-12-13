@@ -204,6 +204,21 @@ estimated cost: $0.0111
 
 Cache reads and writes are disjoint subsets of the input, so together they cannot pass `--input-tokens`; that and a write count without `--input-tokens` are refused with a clean error. Set each model's write rate with `price_per_1m_cache_write_input_usd` in `router.json` (the shipped values are 1.25x the input price; declare 2x if you use one-hour caches); a model without one is assumed to bill writes at 1.25x its input rate. The log records `cache_write_input_tokens`, `route-batch` takes the flag too, and `models` lists each declared write price.
 
+### Reasoning tokens
+
+Reasoning models think before they answer, and those hidden thinking tokens are billed at the output rate on top of the visible answer, so a short reply can still cost several times what its length suggests. Say how much thinking you expect and it is priced as extra output:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --input-tokens 2000 --output-tokens 1000 --reasoning-tokens 4000
+```
+
+```text
+tokens: 2000 in / 1000 out + 4000 reasoning
+estimated cost: $0.0067
+```
+
+`--reasoning-tokens` sits on top of `--output-tokens`, so it needs that flag (visible and hidden output are never double-counted) and a negative count is refused with a clean error. Reasoning tokens count toward the token total, the per-request cap and the context window, and the batch-API discount stacks on them. The log records `reasoning_tokens`, `route-batch` takes the flag too, and `stats` totals reasoning tokens across the log, which is how you spot a tier quietly thinking its way through the budget.
+
 ### Batch API pricing
 
 Work that can wait (translations, summaries, tagging, evaluations) can run on a provider's async batch lane instead of synchronously: OpenAI, Anthropic and Google all bill batch usage at about half the standard rate, in exchange for results within hours rather than seconds. Price a task that way with `--batch-api`:
@@ -217,7 +232,7 @@ batch API: async lane, 50% discount applied
 estimated cost: $0.0008
 ```
 
-The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input and cache-write pricing, batch-API discount pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
+The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write and reasoning-token pricing, batch-API discount pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
 
 ## How routing works
 
@@ -299,7 +314,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-102 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input and cache-write pricing, batch-API discount pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+108 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
