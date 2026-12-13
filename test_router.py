@@ -169,8 +169,10 @@ def test_cli_override_medium(tmp_path):
 
 
 def test_cost_maths(config):
-    # 1,000,000 tokens, half in / half out, strong model: 0.5*3 + 0.5*15 = 9.0
-    assert router.estimate_cost("strong", 1_000_000, config) == 9.0
+    # 1,000,000 tokens, half in / half out, strong model: the
+    # assumed 500k input passes its 200k long-context threshold,
+    # so 0.5*3*2 + 0.5*15*1.5 = 14.25
+    assert router.estimate_cost("strong", 1_000_000, config) == 14.25
     # cheap model: 0.5*0.25 + 0.5*1.25 = 0.75
     assert router.estimate_cost("cheap", 1_000_000, config) == 0.75
     assert router.estimate_cost("cheap", 0, config) == 0.0
@@ -282,8 +284,9 @@ def test_stats_counts_savings(tmp_path, config):
     assert summary["tasks"] == 2
     assert summary["by_model"]["cheap-model"] == 1
     assert summary["by_model"]["strong-model"] == 1
-    # one cheap task saved 9.0 - 0.75 = 8.25; the strong task saved 0
-    assert summary["estimated_saved_vs_all_strong_usd"] == 8.25
+    # one cheap task saved 14.25 - 0.75 = 13.5 (the strong
+    # baseline pays its long-context cliff); the strong task saved 0
+    assert summary["estimated_saved_vs_all_strong_usd"] == 13.5
 
 
 def test_stats_breaks_down_spend_by_model(tmp_path, config):
@@ -292,10 +295,11 @@ def test_stats_breaks_down_spend_by_model(tmp_path, config):
     router.route("refactor the auth module", 1_000_000, config, str(log))
     router.route("fix the typo in the changelog", 2_000_000, config, str(log))
     summary = router.summarise(router.read_log(str(log)))
-    # cheap: 0.75 on 1M tokens + 1.50 on 2M = 2.25; strong: 9.0 on 1M
+    # cheap: 0.75 on 1M tokens + 1.50 on 2M = 2.25; strong: 14.25
+    # on 1M (long-context cliff on the assumed 500k input)
     assert summary["by_model_spend"] == {
         "cheap-model": 2.25,
-        "strong-model": 9.0,
+        "strong-model": 14.25,
     }
     assert summary["by_model_tokens"] == {
         "cheap-model": 3_000_000,
@@ -442,7 +446,7 @@ def test_export_csv_round_trips_log_rows(tmp_path, config):
     assert rows[0]["model"] == "cheap-model"
     assert rows[0]["tokens"] == "1000000"
     assert rows[0]["cost"] == "0.75"
-    assert rows[0]["saved"] == "8.25"
+    assert rows[0]["saved"] == "13.5"
     assert rows[1]["task"] == "refactor the auth module"
     assert rows[1]["difficulty"] == "hard"
     assert rows[1]["model"] == "strong-model"
@@ -1631,3 +1635,112 @@ def test_cli_web_searches_batch_and_stats(tmp_path):
     assert summary["web_searches"] == 5
     assert summary["web_search_cost_usd"] == 0.05
     assert router.summarise([])["web_searches"] == 0
+
+
+def test_estimate_cost_long_context_cliff(config):
+    # Strong declares a 200k threshold at 2x input / 1.5x output.
+    # At the line the plain rates hold: $0.60 + $0.15.
+    assert router.estimate_cost(
+        "strong", 210000, config,
+        input_tokens=200000, output_tokens=10000) == 0.75
+    # Past it the whole request re-rates, not just the excess:
+    # 210k input at $6/1M plus 10k output at $22.50/1M.
+    assert router.estimate_cost(
+        "strong", 220000, config,
+        input_tokens=210000, output_tokens=10000) == 1.485
+    # Without a split the assumed half is judged: 420k total is
+    # 210k assumed input, so the cliff applies there too.
+    assert router.estimate_cost("strong", 420000, config) == 5.985
+
+
+def test_long_context_rerates_cache_and_reasoning(config):
+    # Cached reads take the input multiplier and reasoning takes
+    # the output one, as providers re-rate every rate.
+    assert router.estimate_cost(
+        "strong", 230000, config,
+        input_tokens=210000, output_tokens=10000,
+        cached_input_tokens=100000,
+        reasoning_tokens=10000) == 1.17
+
+
+def test_long_context_flat_and_custom(config):
+    # No threshold declared: flat at any length.
+    assert router.estimate_cost(
+        "cheap", 220000, config,
+        input_tokens=210000, output_tokens=10000) == 0.065
+    # Custom multipliers, e.g. a 3x/3x provider.
+    config["models"]["cheap"]["long_context_threshold_tokens"] = 1000
+    config["models"]["cheap"]["long_context_input_multiplier"] = 3
+    config["models"]["cheap"]["long_context_output_multiplier"] = 3
+    assert router.estimate_cost(
+        "cheap", 3000, config,
+        input_tokens=2000, output_tokens=1000) == 0.00525
+    # A threshold alone defaults to the common 2x / 1.5x.
+    del config["models"]["strong"]["long_context_input_multiplier"]
+    del config["models"]["strong"]["long_context_output_multiplier"]
+    assert router.estimate_cost(
+        "strong", 220000, config,
+        input_tokens=210000, output_tokens=10000) == 1.485
+
+
+def test_long_context_config_validation(config):
+    for bad in (0, -1, 1.5, "200k", True):
+        config["models"]["strong"][
+            "long_context_threshold_tokens"] = bad
+        with pytest.raises(ValueError, match="long_context_threshold"):
+            router.validate_config(config)
+    config["models"]["strong"]["long_context_threshold_tokens"] = 200000
+    for field in ("long_context_input_multiplier",
+                  "long_context_output_multiplier"):
+        for bad in (0, -2, "2", True):
+            config["models"]["strong"][field] = bad
+            with pytest.raises(ValueError, match=field):
+                router.validate_config(config)
+        config["models"]["strong"][field] = 2.0
+    router.validate_config(config)
+
+
+def test_route_long_context_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "refactor the auth module", 0, config, str(log),
+        input_tokens=210000, output_tokens=10000)
+    assert record["long_context"] is True
+    assert record["long_context_threshold_tokens"] == 200000
+    assert record["long_context_input_multiplier"] == 2.0
+    assert record["long_context_output_multiplier"] == 1.5
+    assert record["estimated_cost_usd"] == 1.485
+    # Chosen model is strong, so nothing is saved against itself.
+    assert record["saved_vs_strong_usd"] == 0.0
+    # A flat-priced cheap tier saves more than headline rates: the
+    # strong baseline pays the cliff, cheap does not.
+    cheap = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=210000, output_tokens=10000)
+    assert "long_context" not in cheap
+    assert cheap["estimated_cost_usd"] == 0.065
+    assert cheap["saved_vs_strong_usd"] == 1.42
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["long_context_tasks"] == 1
+    assert router.summarise([])["long_context_tasks"] == 0
+
+
+def test_cli_long_context_stats_and_models(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    # Dry run: the shipped config caps requests at 100k tokens.
+    out = _cli(tmp_path, "route", "--task",
+               "refactor the auth module",
+               "--input-tokens", "210000",
+               "--output-tokens", "10000",
+               "--dry-run", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert ("long context: input past 200000 tokens, whole "
+            "request re-rated at 2x input / 1.5x output") in out.stdout
+    assert "estimated cost: $1.4850" in out.stdout
+    router.route("refactor the auth module", 0, config, str(log),
+                 input_tokens=210000, output_tokens=10000)
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "long-context tasks: 1" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert ("long context over 200000 input tokens at "
+            "2x input / 1.5x output") in out.stdout
