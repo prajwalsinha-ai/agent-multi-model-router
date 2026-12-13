@@ -232,7 +232,22 @@ batch API: async lane, 50% discount applied
 estimated cost: $0.0008
 ```
 
-The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write and reasoning-token pricing, batch-API discount pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
+The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write and reasoning-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
+
+### Service tiers
+
+The same model also sells at different speeds. Flex runs slower, can be throttled when the provider is busy, and bills at about half the standard rate. Priority runs faster and bills at about double (OpenAI now calls this tier fast, and standard is often spelled default, so both spellings are accepted and logged under one name). Price a task on a tier with `--service-tier`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --service-tier priority
+```
+
+```text
+service tier: priority (2x standard rate)
+estimated cost: $0.0030
+```
+
+The multipliers are `service_tier_multipliers` in `router.json` (`flex` 0.5, `standard` 1.0, `priority` 2.0 by default; set 1.75 if that is what your provider charges for priority, and a tier you leave out keeps its usual multiplier). The tier multiplies every rate, cached input and reasoning included, and the always-strong baseline uses the same tier, so the saving still measures routing alone. A service tier cannot combine with `--batch-api`: batch is its own async lane, flex already bills at batch rates, and priority is synchronous. The log records `service_tier` and the multiplier used, `route-batch` takes the flag for every task in the file, and `stats` counts tasks per tier.
 
 ## How routing works
 
@@ -314,7 +329,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-108 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+114 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount and service-tier pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
