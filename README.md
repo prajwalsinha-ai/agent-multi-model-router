@@ -264,6 +264,34 @@ estimated cost: $0.0315
 
 The rate is `web_search_price_per_1k_usd` in `router.json` (10 by default; set 14 for Gemini grounding, or `null`/`0` if your searches carry no per-call fee). The fee is flat per search, so the batch discount and service-tier multiplier change the token part only, and it is owed even when the token count is unknown, which also means it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone. Count the retrieved content in `--input-tokens` as well, since providers bill it as input. The log records `web_searches` and `web_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals searches and search fees.
 
+### Long-context price cliffs
+
+A big context window does not mean one flat rate. Several providers re-rate the whole request once the prompt passes a size line far below the window: Gemini Pro and Grok double the input rate past 200k prompt tokens, OpenAI does the same past 272k input tokens, output rises 1.5x to 2x, and the higher rate covers every token in the request, not just the ones past the line. A prompt 1% over the line can cost twice a prompt 1% under it. Other models price flat across the full window.
+
+Declare the cliff per model in `router.json` and the estimate applies it whenever the input passes the threshold, cached reads and cache writes included at the input multiplier, reasoning at the output one:
+
+```json
+"strong": {
+  "name": "strong-model",
+  "price_per_1m_input_usd": 3.00,
+  "price_per_1m_output_usd": 15.00,
+  "long_context_threshold_tokens": 200000,
+  "long_context_input_multiplier": 2.0,
+  "long_context_output_multiplier": 1.5
+}
+```
+
+```bash
+python3 router.py route --task "refactor the auth module" --input-tokens 210000 --output-tokens 10000 --dry-run
+```
+
+```text
+long context: input past 200000 tokens, whole request re-rated at 2x input / 1.5x output
+estimated cost: $1.4850
+```
+
+Leave the threshold out for a flat-priced model, and leave the multipliers out to get the common 2x input / 1.5x output. Without an input/output split, the assumed half of `--tokens` is judged against the threshold. The always-strong baseline is judged against the strong model's own threshold, so routing a huge prompt to a flat-priced cheap tier saves more than the headline rates suggest. The log records `long_context` with the threshold and multipliers, `models` lists each cliff, and `stats` counts long-context tasks.
+
 ## How routing works
 
 1. **Hard keywords** (refactor, debug, race condition, security, performance, migrate, production, incident...) send a task to the strong model.
