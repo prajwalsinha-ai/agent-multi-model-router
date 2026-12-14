@@ -227,7 +227,20 @@ tokens: 80000 in (64000 cached, 8000 cache write) / 4000 out
 estimated cost: $0.0111
 ```
 
-Cache reads and writes are disjoint subsets of the input, so together they cannot pass `--input-tokens`; that and a write count without `--input-tokens` are refused with a clean error. Set each model's write rate with `price_per_1m_cache_write_input_usd` in `router.json` (the shipped values are 1.25x the input price; declare 2x if you use one-hour caches); a model without one is assumed to bill writes at 1.25x its input rate. The log records `cache_write_input_tokens`, `route-batch` takes the flag too, and `models` lists each declared write price.
+Cache reads and writes are disjoint subsets of the input, so together they cannot pass `--input-tokens`; that and a write count without `--input-tokens` are refused with a clean error. Set each model's write rate with `price_per_1m_cache_write_input_usd` in `router.json` (the shipped values are 1.25x the input price); a model without one is assumed to bill writes at 1.25x its input rate. The log records `cache_write_input_tokens`, `route-batch` takes the flag too, and `models` lists each declared write price.
+
+The lifetime matters too: Anthropic bills a five-minute cache write at 1.25x the input rate and a one-hour write at 2x, so the same call can cost more just for keeping the prefix alive longer. Say which lifetime this call writes with `--cache-write-ttl 5m|1h` and that part is priced at the matching rate:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --input-tokens 80000 --cached-input-tokens 64000 --cache-write-input-tokens 8000 --cache-write-ttl 1h --output-tokens 4000
+```
+
+```text
+tokens: 80000 in (64000 cached, 8000 cache write (1h)) / 4000 out
+estimated cost: $0.0126
+```
+
+Set each model's one-hour write rate with `price_per_1m_cache_write_1h_input_usd` (the shipped values are 2x the input price); a model without one is assumed to bill one-hour writes at 2x its input rate. `--cache-write-ttl` needs `--cache-write-input-tokens`, since a lifetime with no write prices nothing. The log records `cache_write_ttl`, `route-batch` takes the flag too, `models` lists each declared one-hour write price, and `stats` counts tasks per cache-write lifetime.
 
 ### Reasoning tokens
 
@@ -257,7 +270,7 @@ batch API: async lane, 50% discount applied
 estimated cost: $0.0008
 ```
 
-The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write and reasoning-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
+The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write (including the one-hour lifetime) and reasoning-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
 
 ### Service tiers
 
@@ -412,7 +425,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-137 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+143 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime) and reasoning-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
