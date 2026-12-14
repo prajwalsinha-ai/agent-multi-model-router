@@ -86,6 +86,11 @@ def default_config():
                 "price_per_1m_output_usd": 1.25,
                 "price_per_1m_cached_input_usd": 0.025,
                 "price_per_1m_cache_write_input_usd": 0.3125,
+                # Max output is a separate limit from the context
+                # window: a model can read far more than it can
+                # write back in one response, and hidden reasoning
+                # counts against this cap (see escalate_for_output).
+                "max_output_tokens": 16384,
             },
             "medium": {
                 "name": "medium-model",
@@ -93,6 +98,7 @@ def default_config():
                 "price_per_1m_output_usd": 5.00,
                 "price_per_1m_cached_input_usd": 0.10,
                 "price_per_1m_cache_write_input_usd": 1.25,
+                "max_output_tokens": 65536,
             },
             "strong": {
                 "name": "strong-model",
@@ -100,6 +106,7 @@ def default_config():
                 "price_per_1m_output_usd": 15.00,
                 "price_per_1m_cached_input_usd": 0.30,
                 "price_per_1m_cache_write_input_usd": 3.75,
+                "max_output_tokens": 128000,
                 # Long-context cliff: past this many input tokens
                 # the whole request re-rates (see
                 # long_context_rates). Delete for flat pricing.
@@ -200,6 +207,16 @@ def validate_config(config):
         ):
             raise ValueError(
                 f"model '{key}' context_window_tokens must be a "
+                "positive whole number"
+            )
+        max_output = model.get("max_output_tokens")
+        if max_output is not None and (
+            isinstance(max_output, bool)
+            or not isinstance(max_output, int)
+            or max_output <= 0
+        ):
+            raise ValueError(
+                f"model '{key}' max_output_tokens must be a "
                 "positive whole number"
             )
     if config.get("default_model", "cheap") not in models:
@@ -367,6 +384,49 @@ def escalate_for_context(model_key, tokens, config):
     raise ValueError(
         f"context window exceeded: {tokens} tokens fits no configured "
         f"model (chosen {models[model_key]['name']} window is {window})"
+    )
+
+
+def escalate_for_output(model_key, output_tokens, config):
+    """Move a decision up a tier when the answer cannot fit the cap.
+
+    The context window is how much a model can read; max output is
+    how much it can write back in one response, and the two differ
+    by an order of magnitude on many models (a 128k window with a
+    16k output cap, a 1M window with a 64k or 128k cap). A task
+    needing a 40k-token answer fits the cheap window and still gets
+    cut off mid-answer there, so when a model declares
+    max_output_tokens and the known output passes it, the decision
+    escalates to the cheapest stronger tier that can write it (a
+    stronger tier with no declared cap is assumed to fit). Hidden
+    reasoning counts against the cap on reasoning models, so the
+    caller passes visible output plus reasoning. Unknown output
+    (no split given) and undeclared caps are left alone: the gate
+    acts only on a provable mismatch. If every stronger tier
+    provably cannot write it either, ValueError.
+
+    Returns (model_key, reason) where reason is None when the
+    original tier can already write the answer.
+    """
+    models = config.get("models", {})
+    cap = models[model_key].get("max_output_tokens")
+    if not output_tokens or not cap or output_tokens <= cap:
+        return model_key, None
+    idx = TIER_ORDER.index(model_key)
+    for key in TIER_ORDER[idx + 1:]:
+        if key not in models:
+            continue
+        tier_cap = models[key].get("max_output_tokens")
+        if not tier_cap or output_tokens <= tier_cap:
+            return key, (
+                f"max output: {output_tokens} output tokens exceeds "
+                f"{models[model_key]['name']} cap of {cap}, "
+                f"escalated to {models[key]['name']}"
+            )
+    raise ValueError(
+        f"max output exceeded: {output_tokens} output tokens fits no "
+        f"configured model (chosen {models[model_key]['name']} cap "
+        f"is {cap})"
     )
 
 
@@ -614,6 +674,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     The record then carries "context_escalated_from" with the tier
     difficulty alone would have picked. If no tier fits, ValueError
     and nothing is logged.
+    max_output_tokens: the same physical-limit logic for the answer
+    side (see escalate_for_output). When the known output (visible
+    --output-tokens plus --reasoning-tokens, which counts against
+    the cap) passes the chosen tier's declared cap, the decision
+    escalates to the cheapest stronger tier that can write it, even
+    on an override or a dry run, and the record carries
+    "output_escalated_from". Without an output split the answer
+    size is unknown, so nothing escalates; if no tier can write it,
+    ValueError and nothing is logged.
     cached_input_tokens: how many of input_tokens the provider
     serves from its prompt cache, priced at the cached rate instead
     of the full input rate (see estimate_cost). It is a subset of
@@ -747,14 +816,37 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         reasons = reasons + [f"override: forced to {override}"]
     else:
         model_key = pick_model(difficulty, config)
-    escalated_key, context_reason = escalate_for_context(
-        model_key, tokens, config
+    # Both physical limits must hold on the final tier, so apply
+    # the gates until neither moves the decision (escalating for
+    # output could land on a tier whose window is too small, and
+    # the other way round). Each gate only ever moves up a tier,
+    # so this settles in at most a few passes.
+    known_output = (
+        (output_tokens or 0) + (reasoning_tokens or 0)
+        if output_tokens is not None else 0
     )
     context_escalated_from = None
-    if context_reason:
-        context_escalated_from = model_key
-        model_key = escalated_key
-        reasons = reasons + [context_reason]
+    output_escalated_from = None
+    for _ in range(len(TIER_ORDER) + 1):
+        escalated_key, context_reason = escalate_for_context(
+            model_key, tokens, config
+        )
+        if context_reason:
+            if context_escalated_from is None:
+                context_escalated_from = model_key
+            model_key = escalated_key
+            reasons = reasons + [context_reason]
+            continue
+        escalated_key, output_reason = escalate_for_output(
+            model_key, known_output, config
+        )
+        if output_reason:
+            if output_escalated_from is None:
+                output_escalated_from = model_key
+            model_key = escalated_key
+            reasons = reasons + [output_reason]
+            continue
+        break
     model = config["models"][model_key]
     cost = estimate_cost(model_key, tokens, config,
                          input_tokens, output_tokens,
@@ -846,6 +938,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["override"] = True
     if context_escalated_from:
         record["context_escalated_from"] = context_escalated_from
+    if output_escalated_from:
+        record["output_escalated_from"] = output_escalated_from
     if budget_warning:
         record["budget_warning"] = budget_warning
     if dry_run:
@@ -1032,6 +1126,9 @@ def summarise(records):
         "long_context_tasks": sum(
             1 for r in records if r.get("long_context")
         ),
+        "output_escalated_tasks": sum(
+            1 for r in records if r.get("output_escalated_from")
+        ),
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
@@ -1092,6 +1189,12 @@ def cmd_route(args):
             "context: escalated from "
             f"{record['context_escalated_from']} tier, task does not "
             "fit its context window"
+        )
+    if record.get("output_escalated_from"):
+        print(
+            "max output: escalated from "
+            f"{record['output_escalated_from']} tier, answer does "
+            "not fit its output cap"
         )
     if record.get("budget_warning"):
         print(f"warning: {record['budget_warning']}")
@@ -1250,6 +1353,11 @@ def cmd_stats(args):
         print(f"reasoning tokens: {summary['reasoning_tokens']}")
     if summary.get("long_context_tasks"):
         print(f"long-context tasks: {summary['long_context_tasks']}")
+    if summary.get("output_escalated_tasks"):
+        print(
+            "output-escalated tasks: "
+            f"{summary['output_escalated_tasks']}"
+        )
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
     if summary.get("data_residency_tasks"):
@@ -1333,6 +1441,10 @@ def cmd_models(args):
     for key, model in config["models"].items():
         window = model.get("context_window_tokens")
         window_note = f", {window} token context" if window else ""
+        max_output = model.get("max_output_tokens")
+        output_note = (
+            f", {max_output} max output" if max_output else ""
+        )
         cached_price = model.get("price_per_1m_cached_input_usd")
         cached_note = (
             f", ${cached_price}/1M cached input"
@@ -1355,7 +1467,7 @@ def cmd_models(args):
             f"(${model['price_per_1m_input_usd']}/1M input"
             f"{cached_note}{write_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
-            f"{window_note}{long_note})"
+            f"{window_note}{output_note}{long_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
     return 0
