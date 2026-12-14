@@ -22,6 +22,9 @@ Usage:
         --tokens 2000 --service-tier priority
     python3 router.py route --task "fix the typo in README" \
         --tokens 2000 --data-residency
+    python3 router.py route --task "transcribe the call" \
+        --input-tokens 10000 --audio-input-tokens 8000 \
+        --output-tokens 2000 --audio-output-tokens 1000
     python3 router.py route --task "fix the typo in the README" \
         --input-tokens 80000 --cached-input-tokens 64000 \
         --cache-write-input-tokens 8000 --output-tokens 4000
@@ -87,6 +90,8 @@ def default_config():
                 "price_per_1m_cached_input_usd": 0.025,
                 "price_per_1m_cache_write_input_usd": 0.3125,
                 "price_per_1m_cache_write_1h_input_usd": 0.50,
+                "price_per_1m_audio_input_usd": 2.00,
+                "price_per_1m_audio_output_usd": 5.00,
                 # Max output is a separate limit from the context
                 # window: a model can read far more than it can
                 # write back in one response, and hidden reasoning
@@ -100,6 +105,8 @@ def default_config():
                 "price_per_1m_cached_input_usd": 0.10,
                 "price_per_1m_cache_write_input_usd": 1.25,
                 "price_per_1m_cache_write_1h_input_usd": 2.00,
+                "price_per_1m_audio_input_usd": 8.00,
+                "price_per_1m_audio_output_usd": 20.00,
                 "max_output_tokens": 65536,
             },
             "strong": {
@@ -109,6 +116,8 @@ def default_config():
                 "price_per_1m_cached_input_usd": 0.30,
                 "price_per_1m_cache_write_input_usd": 3.75,
                 "price_per_1m_cache_write_1h_input_usd": 6.00,
+                "price_per_1m_audio_input_usd": 24.00,
+                "price_per_1m_audio_output_usd": 60.00,
                 "max_output_tokens": 128000,
                 # Long-context cliff: past this many input tokens
                 # the whole request re-rates (see
@@ -172,7 +181,9 @@ def validate_config(config):
                 raise ValueError(f"model '{key}' is missing '{field}'")
         for field in ("price_per_1m_cached_input_usd",
                       "price_per_1m_cache_write_input_usd",
-                      "price_per_1m_cache_write_1h_input_usd"):
+                      "price_per_1m_cache_write_1h_input_usd",
+                      "price_per_1m_audio_input_usd",
+                      "price_per_1m_audio_output_usd"):
             price = model.get(field)
             if price is not None and (
                 isinstance(price, bool)
@@ -545,7 +556,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   batch_api=False, cache_write_input_tokens=None,
                   reasoning_tokens=None, service_tier=None,
                   web_searches=None, data_residency=False,
-                  cache_write_ttl=None):
+                  cache_write_ttl=None, audio_input_tokens=None,
+                  audio_output_tokens=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -565,7 +577,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     one-hour cache bills 2x against 1.25x for five minutes; one
     config can then price both lifetimes per call.
     Cached reads and cache writes are disjoint subsets of the
-    input. reasoning_tokens are hidden thinking tokens on top of
+    input. audio_input_tokens and audio_output_tokens are the
+    spoken parts of the input and visible output, priced at
+    price_per_1m_audio_input_usd / price_per_1m_audio_output_usd
+    when declared, else 8x the input rate and 4x the output
+    rate: realtime voice models bill audio far above text (one
+    flagship lists $32 per 1M audio input and $64 audio output
+    against $4 text input), so a voice call priced as text
+    understates its cost several times over. Audio input is
+    disjoint from cached reads and writes; audio output is part
+    of the visible output, never of reasoning. reasoning_tokens are hidden thinking tokens on top of
     the visible output, billed at the output rate (providers charge
     reasoning as output), so they are added to output_tokens here.
     With
@@ -604,6 +625,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         out_tokens = output_tokens or 0
         cached = cached_input_tokens or 0
         cache_write = cache_write_input_tokens or 0
+        audio_in = audio_input_tokens or 0
+        audio_out = audio_output_tokens or 0
+        audio_in_price = entry.get(
+            "price_per_1m_audio_input_usd",
+            8.0 * entry["price_per_1m_input_usd"],
+        )
+        audio_out_price = entry.get(
+            "price_per_1m_audio_output_usd",
+            4.0 * entry["price_per_1m_output_usd"],
+        )
         cached_price = entry.get(
             "price_per_1m_cached_input_usd",
             0.1 * entry["price_per_1m_input_usd"],
@@ -619,14 +650,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                 1.25 * entry["price_per_1m_input_usd"],
             )
         input_cost = (
-            (in_tokens - cached - cache_write) / 1_000_000
-            * entry["price_per_1m_input_usd"]
+            (in_tokens - cached - cache_write - audio_in)
+            / 1_000_000 * entry["price_per_1m_input_usd"]
             + cached / 1_000_000 * cached_price
             + cache_write / 1_000_000 * cache_write_price
+            + audio_in / 1_000_000 * audio_in_price
         )
         output_cost = (
-            (out_tokens + (reasoning_tokens or 0)) / 1_000_000
-            * entry["price_per_1m_output_usd"]
+            (out_tokens - audio_out + (reasoning_tokens or 0))
+            / 1_000_000 * entry["price_per_1m_output_usd"]
+            + audio_out / 1_000_000 * audio_out_price
         )
         effective_input = in_tokens
     else:
@@ -671,7 +704,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           cached_input_tokens=None, batch_api=False,
           cache_write_input_tokens=None, reasoning_tokens=None,
           service_tier=None, web_searches=None,
-          data_residency=False, cache_write_ttl=None):
+          data_residency=False, cache_write_ttl=None,
+          audio_input_tokens=None, audio_output_tokens=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -768,6 +802,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     model's own threshold, so a flat-priced cheap tier can save
     more than the headline rates suggest. The log records
     "long_context" with the threshold and multipliers used.
+    audio_input_tokens/audio_output_tokens: the spoken parts of
+    the input and visible output, priced at the audio rates
+    (see estimate_cost). Each needs its parent count, audio
+    input plus cached reads and writes cannot pass the input,
+    and audio output cannot pass the visible output. The log
+    records both counts.
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -838,6 +878,35 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                 "cached_input_tokens plus cache_write_input_tokens "
                 "cannot pass input_tokens"
             )
+    if audio_input_tokens is not None:
+        if input_tokens is None:
+            raise ValueError(
+                "--audio-input-tokens needs --input-tokens: audio "
+                "tokens are a subset of the input"
+            )
+        if audio_input_tokens < 0:
+            raise ValueError("audio_input_tokens must not be negative")
+        if (cached_input_tokens or 0) \
+                + (cache_write_input_tokens or 0) \
+                + audio_input_tokens > input_tokens:
+            raise ValueError(
+                "cached, cache-write and audio input tokens "
+                "together cannot pass input_tokens"
+            )
+    if audio_output_tokens is not None:
+        if output_tokens is None:
+            raise ValueError(
+                "--audio-output-tokens needs --output-tokens: "
+                "audio tokens are a subset of the visible output"
+            )
+        if audio_output_tokens < 0:
+            raise ValueError(
+                "audio_output_tokens must not be negative"
+            )
+        if audio_output_tokens > output_tokens:
+            raise ValueError(
+                "audio_output_tokens cannot pass output_tokens"
+            )
     if reasoning_tokens is not None:
         if output_tokens is None:
             raise ValueError(
@@ -899,7 +968,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          service_tier=service_tier,
                          web_searches=web_searches,
                          data_residency=data_residency,
-                         cache_write_ttl=cache_write_ttl)
+                         cache_write_ttl=cache_write_ttl,
+                         audio_input_tokens=audio_input_tokens,
+                         audio_output_tokens=audio_output_tokens)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -910,7 +981,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 service_tier=service_tier,
                                 web_searches=web_searches,
                                 data_residency=data_residency,
-                                cache_write_ttl=cache_write_ttl)
+                                cache_write_ttl=cache_write_ttl,
+                                audio_input_tokens=audio_input_tokens,
+                                audio_output_tokens=(
+                                    audio_output_tokens))
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -950,6 +1024,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["cache_write_input_tokens"] = cache_write_input_tokens
     if cache_write_ttl is not None:
         record["cache_write_ttl"] = cache_write_ttl
+    if audio_input_tokens is not None:
+        record["audio_input_tokens"] = audio_input_tokens
+    if audio_output_tokens is not None:
+        record["audio_output_tokens"] = audio_output_tokens
     if reasoning_tokens is not None:
         record["reasoning_tokens"] = reasoning_tokens
     if batch_api:
@@ -1017,7 +1095,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 cached_input_tokens=None, batch_api=False,
                 cache_write_input_tokens=None, reasoning_tokens=None,
                 service_tier=None, web_searches=None,
-                data_residency=False, cache_write_ttl=None):
+                data_residency=False, cache_write_ttl=None,
+                audio_input_tokens=None, audio_output_tokens=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1070,6 +1149,24 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
         or web_searches < 0
     ):
         raise ValueError("web_searches must be a non-negative whole number")
+    if audio_input_tokens is not None and (
+        input_tokens is None or audio_input_tokens < 0
+        or (cached_input_tokens or 0)
+        + (cache_write_input_tokens or 0)
+        + audio_input_tokens > input_tokens
+    ):
+        raise ValueError(
+            "--audio-input-tokens needs --input-tokens and, with "
+            "cached and cache-write tokens, cannot pass it"
+        )
+    if audio_output_tokens is not None and (
+        output_tokens is None or audio_output_tokens < 0
+        or audio_output_tokens > output_tokens
+    ):
+        raise ValueError(
+            "--audio-output-tokens needs --output-tokens and "
+            "cannot pass it"
+        )
     if reasoning_tokens is not None and (
         output_tokens is None or reasoning_tokens < 0
     ):
@@ -1092,7 +1189,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            service_tier=service_tier,
                            web_searches=web_searches,
                            data_residency=data_residency,
-                           cache_write_ttl=cache_write_ttl)
+                           cache_write_ttl=cache_write_ttl,
+                           audio_input_tokens=audio_input_tokens,
+                           audio_output_tokens=audio_output_tokens)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1174,6 +1273,12 @@ def summarise(records):
         "by_week": by_week,
         "estimated_spent_usd": round(spent, 4),
         "estimated_saved_vs_all_strong_usd": round(saved, 4),
+        "audio_input_tokens": sum(
+            r.get("audio_input_tokens", 0) for r in records
+        ),
+        "audio_output_tokens": sum(
+            r.get("audio_output_tokens", 0) for r in records
+        ),
         "reasoning_tokens": sum(
             r.get("reasoning_tokens", 0) for r in records
         ),
@@ -1227,7 +1332,9 @@ def cmd_route(args):
                        service_tier=args.service_tier,
                        web_searches=args.web_searches,
                        data_residency=args.data_residency,
-                       cache_write_ttl=args.cache_write_ttl)
+                       cache_write_ttl=args.cache_write_ttl,
+                       audio_input_tokens=args.audio_input_tokens,
+                       audio_output_tokens=args.audio_output_tokens)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1264,6 +1371,8 @@ def cmd_route(args):
         notes = []
         if "cached_input_tokens" in record:
             notes.append(f"{record['cached_input_tokens']} cached")
+        if "audio_input_tokens" in record:
+            notes.append(f"{record['audio_input_tokens']} audio")
         if "cache_write_input_tokens" in record:
             ttl_note = (
                 f" ({record['cache_write_ttl']})"
@@ -1277,9 +1386,14 @@ def cmd_route(args):
             f" + {record['reasoning_tokens']} reasoning"
             if "reasoning_tokens" in record else ""
         )
+        audio_out_note = (
+            f" ({record['audio_output_tokens']} audio)"
+            if "audio_output_tokens" in record else ""
+        )
         print(
             f"tokens: {record['input_tokens']} in{cached_note} / "
-            f"{record['output_tokens']} out{reasoning_note}"
+            f"{record['output_tokens']} out{audio_out_note}"
+            f"{reasoning_note}"
         )
     if record.get("batch_api"):
         print(
@@ -1344,7 +1458,11 @@ def cmd_route_batch(args):
                              service_tier=args.service_tier,
                              web_searches=args.web_searches,
                              data_residency=args.data_residency,
-                             cache_write_ttl=args.cache_write_ttl)
+                             cache_write_ttl=args.cache_write_ttl,
+                             audio_input_tokens=(
+                                 args.audio_input_tokens),
+                             audio_output_tokens=(
+                                 args.audio_output_tokens))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1417,6 +1535,12 @@ def cmd_stats(args):
     cap = config.get("max_tokens_per_request")
     if cap:
         print(f"per-request token cap: {cap} tokens")
+    if summary.get("audio_input_tokens") or summary.get(
+            "audio_output_tokens"):
+        print(
+            f"audio tokens: {summary['audio_input_tokens']} in / "
+            f"{summary['audio_output_tokens']} out"
+        )
     if summary.get("reasoning_tokens"):
         print(f"reasoning tokens: {summary['reasoning_tokens']}")
     if summary.get("long_context_tasks"):
@@ -1534,6 +1658,16 @@ def cmd_models(args):
         )
         if write_1h_price is not None:
             write_note += f", ${write_1h_price}/1M cache write (1h)"
+        audio_in_price = model.get("price_per_1m_audio_input_usd")
+        audio_out_price = model.get(
+            "price_per_1m_audio_output_usd"
+        )
+        audio_note = (
+            f", ${audio_in_price}/1M audio input, "
+            f"${audio_out_price}/1M audio output"
+            if audio_in_price is not None
+            and audio_out_price is not None else ""
+        )
         threshold = model.get("long_context_threshold_tokens")
         rates = long_context_rates(model, (threshold or 0) + 1)
         long_note = (
@@ -1546,7 +1680,7 @@ def cmd_models(args):
             f"(${model['price_per_1m_input_usd']}/1M input"
             f"{cached_note}{write_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
-            f"{window_note}{output_note}{long_note})"
+            f"{audio_note}{window_note}{output_note}{long_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
     return 0
@@ -1586,6 +1720,17 @@ def main(argv=None):
                          help="Hidden thinking tokens on top of the "
                               "visible --output-tokens, billed at "
                               "the output rate (needs "
+                              "--output-tokens)")
+    p_route.add_argument("--audio-input-tokens", type=int,
+                         default=None,
+                         help="Of the input tokens, how many are "
+                              "audio, priced at the audio input "
+                              "rate (needs --input-tokens)")
+    p_route.add_argument("--audio-output-tokens", type=int,
+                         default=None,
+                         help="Of the visible output tokens, how "
+                              "many are audio, priced at the "
+                              "audio output rate (needs "
                               "--output-tokens)")
     p_route.add_argument("--batch-api", action="store_true",
                          help="Price this task at the async batch-API "
@@ -1654,6 +1799,16 @@ def main(argv=None):
                          help="Hidden thinking tokens per task on "
                               "top of the visible --output-tokens, "
                               "billed at the output rate (needs "
+                              "--output-tokens)")
+    p_batch.add_argument("--audio-input-tokens", type=int,
+                         default=None,
+                         help="Of the input tokens per task, how "
+                              "many are audio (needs "
+                              "--input-tokens)")
+    p_batch.add_argument("--audio-output-tokens", type=int,
+                         default=None,
+                         help="Of the visible output tokens per "
+                              "task, how many are audio (needs "
                               "--output-tokens)")
     p_batch.add_argument("--batch-api", action="store_true",
                          help="Price every task at the async batch-API "
