@@ -264,6 +264,21 @@ estimated cost: $0.0315
 
 The rate is `web_search_price_per_1k_usd` in `router.json` (10 by default; set 14 for Gemini grounding, or `null`/`0` if your searches carry no per-call fee). The fee is flat per search, so the batch discount and service-tier multiplier change the token part only, and it is owed even when the token count is unknown, which also means it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone. Count the retrieved content in `--input-tokens` as well, since providers bill it as input. The log records `web_searches` and `web_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals searches and search fees.
 
+### Data residency pricing
+
+Global routing is the cheap default. Pinning inference to one geography costs more: OpenAI regional processing endpoints add a 10% uplift, and Anthropic US-only inference (`inference_geo`) multiplies every token category, cache reads and writes included, by 1.1. Price a pinned task with `--data-residency`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 20000 --data-residency
+```
+
+```text
+data residency: inference pinned to one geography, 1.1x token rate
+estimated cost: $0.0165
+```
+
+The multiplier is `data_residency_multiplier` in `router.json` (1.1 by default; set `null` or `1` if your provider charges no residency premium). It multiplies the token cost only, so the flat web-search fee is unchanged, and it stacks with cached-input, reasoning, batch and service-tier pricing. The always-strong baseline pays the same uplift, so the saving still measures routing alone. The log records `data_residency` and the multiplier used, `route-batch` takes the flag for every task in the file, and `stats` counts data residency tasks.
+
 ### Long-context price cliffs
 
 A big context window does not mean one flat rate. Several providers re-rate the whole request once the prompt passes a size line far below the window: Gemini Pro and Grok double the input rate past 200k prompt tokens, OpenAI does the same past 272k input tokens, output rises 1.5x to 2x, and the higher rate covers every token in the request, not just the ones past the line. A prompt 1% over the line can cost twice a prompt 1% under it. Other models price flat across the full window.
