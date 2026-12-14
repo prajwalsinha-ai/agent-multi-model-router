@@ -161,6 +161,31 @@ context: escalated from cheap tier, task does not fit its context window
 
 The decision moves to the cheapest stronger tier that fits, never further than it must. Models without a declared window are left alone, unknown token counts never escalate, and if no configured tier can hold the task the route is refused with a clean error and nothing is logged. Escalation applies even with `--override` and `--dry-run`: the window is a physical limit, not a preference. The log record carries `"context_escalated_from"` so you can see how often size, not difficulty, picked the model. `models` lists each declared window.
 
+## Max-output escalation
+
+The context window is how much a model can read; the max output is how much it can write back in one response, and the two are separate limits that often differ by an order of magnitude: a 128k window with a 16k output cap, a 1M window with a 64k or 128k cap. A task needing a 40k-token answer fits the cheap model's window and still gets cut off mid-answer there. Declare each model's cap in `router.json` and the router escalates before dispatch:
+
+```json
+{
+  "models": {
+    "cheap":  {"name": "cheap-model",  "max_output_tokens": 16384},
+    "medium": {"name": "medium-model", "max_output_tokens": 65536},
+    "strong": {"name": "strong-model", "max_output_tokens": 128000}
+  }
+}
+```
+
+```bash
+python3 router.py route --task "fix the typo in the README" --input-tokens 1000 --output-tokens 20000
+```
+
+```text
+model: medium-model
+max output: escalated from cheap tier, answer does not fit its output cap
+```
+
+Hidden reasoning counts against the cap on reasoning models, so `--reasoning-tokens` is added to the visible output before judging. The decision moves to the cheapest stronger tier that can write the answer, never further than it must, and both physical limits (window and output cap) must hold on the final tier. Models without a declared cap are left alone, a task with no input/output split has an unknown answer size and never escalates for output, and if no configured tier can write the answer the route is refused with a clean error and nothing is logged. Escalation applies even with `--override` and `--dry-run`. The log record carries `"output_escalated_from"`, `models` lists each declared cap, and `stats` counts output-escalated tasks.
+
 ## Input and output tokens
 
 Providers bill output tokens at several times the input price, so a single total can hide the real cost: 2,000 tokens that are mostly input cost far less than 2,000 tokens that are mostly output. Pass the split instead of a total and the estimate uses each side's own price:
@@ -387,7 +412,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-120 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+137 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write and reasoning-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
