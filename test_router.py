@@ -1744,3 +1744,92 @@ def test_cli_long_context_stats_and_models(tmp_path, config):
     out = _cli(tmp_path, "models")
     assert ("long context over 200000 input tokens at "
             "2x input / 1.5x output") in out.stdout
+
+
+def test_data_residency_cost_maths(config):
+    # Global routing is the plain rate; pinning inference to one
+    # geography multiplies every token category by 1.1.
+    assert router.estimate_cost("cheap", 2000, config) == 0.0015
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True) == 0.00165
+    # Cached reads and writes take the uplift too, like the
+    # providers' "all token categories" wording.
+    split = dict(input_tokens=80000, cached_input_tokens=64000,
+                 cache_write_input_tokens=8000, output_tokens=4000)
+    plain = router.estimate_cost("cheap", 84000, config, **split)
+    pinned = router.estimate_cost(
+        "cheap", 84000, config, data_residency=True, **split)
+    assert pinned == round(plain * 1.1, 6)
+    # It stacks with the batch discount, but the flat web-search
+    # fee is not a token rate and is not uplifted.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        data_residency=True) == 0.000825
+    assert router.estimate_cost(
+        "cheap", 2000, config, web_searches=3,
+        data_residency=True) == 0.03165
+    # Unknown tokens: nothing to uplift, search fee still owed.
+    assert router.estimate_cost(
+        "cheap", 0, config, web_searches=3,
+        data_residency=True) == 0.03
+
+
+def test_data_residency_multiplier_config(config):
+    config["data_residency_multiplier"] = 1.25
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True) == 0.001875
+    # Null means the provider charges no residency premium.
+    config["data_residency_multiplier"] = None
+    assert router.data_residency_multiplier(config) == 1.0
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True) == 0.0015
+    # Missing key falls back to the usual 1.1.
+    del config["data_residency_multiplier"]
+    assert router.data_residency_multiplier(config) == 1.1
+    for bad in (0, -1.1, "1.1", True):
+        config["data_residency_multiplier"] = bad
+        with pytest.raises(ValueError,
+                           match="data_residency_multiplier"):
+            router.validate_config(config)
+
+
+def test_route_data_residency_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 2000, config, str(log),
+        data_residency=True)
+    assert record["data_residency"] is True
+    assert record["data_residency_multiplier"] == 1.1
+    assert record["estimated_cost_usd"] == 0.00165
+    # Baseline pays the same uplift, so the saving is routing only.
+    assert record["saved_vs_strong_usd"] == 0.01815
+    plain = router.route(
+        "fix the typo in the README", 2000, config, str(log))
+    assert "data_residency" not in plain
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["data_residency_tasks"] == 1
+    assert router.summarise([])["data_residency_tasks"] == 0
+
+
+def test_cli_data_residency_and_stats(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "20000",
+               "--data-residency", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert ("data residency: inference pinned to one geography, "
+            "1.1x token rate") in out.stdout
+    assert "estimated cost: $0.0165" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "data residency tasks: 1" in out.stdout
+
+
+def test_route_batch_data_residency(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README", "rename the helper"],
+        2000, config, str(log), data_residency=True)
+    assert not result["failed"]
+    assert all(r["data_residency"] for r in result["routed"])
+    assert all(r["estimated_cost_usd"] == 0.00165
+               for r in result["routed"])
