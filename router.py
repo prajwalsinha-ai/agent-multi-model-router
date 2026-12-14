@@ -86,6 +86,7 @@ def default_config():
                 "price_per_1m_output_usd": 1.25,
                 "price_per_1m_cached_input_usd": 0.025,
                 "price_per_1m_cache_write_input_usd": 0.3125,
+                "price_per_1m_cache_write_1h_input_usd": 0.50,
                 # Max output is a separate limit from the context
                 # window: a model can read far more than it can
                 # write back in one response, and hidden reasoning
@@ -98,6 +99,7 @@ def default_config():
                 "price_per_1m_output_usd": 5.00,
                 "price_per_1m_cached_input_usd": 0.10,
                 "price_per_1m_cache_write_input_usd": 1.25,
+                "price_per_1m_cache_write_1h_input_usd": 2.00,
                 "max_output_tokens": 65536,
             },
             "strong": {
@@ -106,6 +108,7 @@ def default_config():
                 "price_per_1m_output_usd": 15.00,
                 "price_per_1m_cached_input_usd": 0.30,
                 "price_per_1m_cache_write_input_usd": 3.75,
+                "price_per_1m_cache_write_1h_input_usd": 6.00,
                 "max_output_tokens": 128000,
                 # Long-context cliff: past this many input tokens
                 # the whole request re-rates (see
@@ -168,7 +171,8 @@ def validate_config(config):
             if field not in model:
                 raise ValueError(f"model '{key}' is missing '{field}'")
         for field in ("price_per_1m_cached_input_usd",
-                      "price_per_1m_cache_write_input_usd"):
+                      "price_per_1m_cache_write_input_usd",
+                      "price_per_1m_cache_write_1h_input_usd"):
             price = model.get(field)
             if price is not None and (
                 isinstance(price, bool)
@@ -517,11 +521,31 @@ def long_context_rates(entry, input_tokens):
     )
 
 
+CACHE_WRITE_TTLS = ("5m", "1h")
+
+
+def normalise_cache_write_ttl(cache_write_ttl):
+    """Canonical cache-write lifetime, or None.
+
+    Anthropic prices the two lifetimes differently: a 5-minute
+    cache write bills 1.25x the input rate and a 1-hour write
+    bills 2x, so the lifetime is a per-call pricing choice, not
+    a model property. None means the usual short lifetime.
+    """
+    if cache_write_ttl is None:
+        return None
+    ttl = str(cache_write_ttl).lower()
+    if ttl not in CACHE_WRITE_TTLS:
+        raise ValueError("cache_write_ttl must be '5m' or '1h'")
+    return ttl
+
+
 def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None, cached_input_tokens=None,
                   batch_api=False, cache_write_input_tokens=None,
                   reasoning_tokens=None, service_tier=None,
-                  web_searches=None, data_residency=False):
+                  web_searches=None, data_residency=False,
+                  cache_write_ttl=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -534,9 +558,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the cache on this call, priced at
     price_per_1m_cache_write_input_usd when declared, else 1.25x
     the input rate: Anthropic and OpenAI bill a cache write above
-    the plain input rate (1.25x, or 2x for a one-hour Anthropic
-    cache, which the declared price can express), so a first call
-    that warms the cache costs more, not less, than no caching.
+    the plain input rate, so a first call that warms the cache
+    costs more, not less, than no caching. cache_write_ttl="1h"
+    prices the write at price_per_1m_cache_write_1h_input_usd
+    when declared, else 2x the input rate, because Anthropic's
+    one-hour cache bills 2x against 1.25x for five minutes; one
+    config can then price both lifetimes per call.
     Cached reads and cache writes are disjoint subsets of the
     input. reasoning_tokens are hidden thinking tokens on top of
     the visible output, billed at the output rate (providers charge
@@ -581,10 +608,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
             "price_per_1m_cached_input_usd",
             0.1 * entry["price_per_1m_input_usd"],
         )
-        cache_write_price = entry.get(
-            "price_per_1m_cache_write_input_usd",
-            1.25 * entry["price_per_1m_input_usd"],
-        )
+        if normalise_cache_write_ttl(cache_write_ttl) == "1h":
+            cache_write_price = entry.get(
+                "price_per_1m_cache_write_1h_input_usd",
+                2.0 * entry["price_per_1m_input_usd"],
+            )
+        else:
+            cache_write_price = entry.get(
+                "price_per_1m_cache_write_input_usd",
+                1.25 * entry["price_per_1m_input_usd"],
+            )
         input_cost = (
             (in_tokens - cached - cache_write) / 1_000_000
             * entry["price_per_1m_input_usd"]
@@ -638,7 +671,7 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           cached_input_tokens=None, batch_api=False,
           cache_write_input_tokens=None, reasoning_tokens=None,
           service_tier=None, web_searches=None,
-          data_residency=False):
+          data_residency=False, cache_write_ttl=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -695,7 +728,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     (see estimate_cost). Like cached reads it needs --input-tokens;
     reads and writes together cannot pass the input, since a token
     is read from cache, written to it, or neither. The log records
-    it as "cache_write_input_tokens".
+    it as "cache_write_input_tokens". cache_write_ttl ("5m" or
+    "1h") picks the write lifetime priced for this call (see
+    estimate_cost); it needs cache_write_input_tokens, since a
+    lifetime with no write prices nothing, and the log records it
+    as "cache_write_ttl".
     reasoning_tokens: hidden thinking tokens beyond the visible
     --output-tokens, billed at the output rate (see estimate_cost).
     Needs --output-tokens so visible and hidden output are never
@@ -739,6 +776,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     The log records "data_residency" and the multiplier used.
     """
     service_tier = normalise_service_tier(service_tier)
+    cache_write_ttl = normalise_cache_write_ttl(cache_write_ttl)
+    if cache_write_ttl is not None and cache_write_input_tokens is None:
+        raise ValueError(
+            "--cache-write-ttl needs --cache-write-input-tokens: "
+            "a lifetime with no cache write prices nothing"
+        )
     if batch_api and service_tier not in (None, "standard"):
         raise ValueError(
             "--service-tier cannot combine with --batch-api: batch "
@@ -855,7 +898,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          reasoning_tokens=reasoning_tokens,
                          service_tier=service_tier,
                          web_searches=web_searches,
-                         data_residency=data_residency)
+                         data_residency=data_residency,
+                         cache_write_ttl=cache_write_ttl)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -865,7 +909,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 reasoning_tokens=reasoning_tokens,
                                 service_tier=service_tier,
                                 web_searches=web_searches,
-                                data_residency=data_residency)
+                                data_residency=data_residency,
+                                cache_write_ttl=cache_write_ttl)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -903,6 +948,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["cached_input_tokens"] = cached_input_tokens
     if cache_write_input_tokens is not None:
         record["cache_write_input_tokens"] = cache_write_input_tokens
+    if cache_write_ttl is not None:
+        record["cache_write_ttl"] = cache_write_ttl
     if reasoning_tokens is not None:
         record["reasoning_tokens"] = reasoning_tokens
     if batch_api:
@@ -970,7 +1017,7 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 cached_input_tokens=None, batch_api=False,
                 cache_write_input_tokens=None, reasoning_tokens=None,
                 service_tier=None, web_searches=None,
-                data_residency=False):
+                data_residency=False, cache_write_ttl=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1005,6 +1052,12 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--cache-write-input-tokens needs --input-tokens and, "
             "with --cached-input-tokens, cannot pass it"
         )
+    cache_write_ttl = normalise_cache_write_ttl(cache_write_ttl)
+    if cache_write_ttl is not None and cache_write_input_tokens is None:
+        raise ValueError(
+            "--cache-write-ttl needs --cache-write-input-tokens: "
+            "a lifetime with no cache write prices nothing"
+        )
     service_tier = normalise_service_tier(service_tier)
     if batch_api and service_tier not in (None, "standard"):
         raise ValueError(
@@ -1038,7 +1091,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            reasoning_tokens=reasoning_tokens,
                            service_tier=service_tier,
                            web_searches=web_searches,
-                           data_residency=data_residency)
+                           data_residency=data_residency,
+                           cache_write_ttl=cache_write_ttl)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1132,6 +1186,13 @@ def summarise(records):
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
+        "by_cache_write_ttl": {
+            ttl: sum(
+                1 for r in records if r.get("cache_write_ttl") == ttl
+            )
+            for ttl in CACHE_WRITE_TTLS
+            if any(r.get("cache_write_ttl") == ttl for r in records)
+        },
         "data_residency_tasks": sum(
             1 for r in records if r.get("data_residency")
         ),
@@ -1165,7 +1226,8 @@ def cmd_route(args):
                        reasoning_tokens=args.reasoning_tokens,
                        service_tier=args.service_tier,
                        web_searches=args.web_searches,
-                       data_residency=args.data_residency)
+                       data_residency=args.data_residency,
+                       cache_write_ttl=args.cache_write_ttl)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1203,8 +1265,13 @@ def cmd_route(args):
         if "cached_input_tokens" in record:
             notes.append(f"{record['cached_input_tokens']} cached")
         if "cache_write_input_tokens" in record:
+            ttl_note = (
+                f" ({record['cache_write_ttl']})"
+                if record.get("cache_write_ttl") else ""
+            )
             notes.append(
-                f"{record['cache_write_input_tokens']} cache write")
+                f"{record['cache_write_input_tokens']} cache write"
+                f"{ttl_note}")
         cached_note = f" ({', '.join(notes)})" if notes else ""
         reasoning_note = (
             f" + {record['reasoning_tokens']} reasoning"
@@ -1276,7 +1343,8 @@ def cmd_route_batch(args):
                              reasoning_tokens=args.reasoning_tokens,
                              service_tier=args.service_tier,
                              web_searches=args.web_searches,
-                             data_residency=args.data_residency)
+                             data_residency=args.data_residency,
+                             cache_write_ttl=args.cache_write_ttl)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1360,6 +1428,12 @@ def cmd_stats(args):
         )
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
+    if summary.get("by_cache_write_ttl"):
+        ttls = ", ".join(
+            f"{ttl} {count}"
+            for ttl, count in summary["by_cache_write_ttl"].items()
+        )
+        print(f"cache-write TTLs: {ttls}")
     if summary.get("data_residency_tasks"):
         print(
             "data residency tasks: "
@@ -1455,6 +1529,11 @@ def cmd_models(args):
             f", ${write_price}/1M cache write"
             if write_price is not None else ""
         )
+        write_1h_price = model.get(
+            "price_per_1m_cache_write_1h_input_usd"
+        )
+        if write_1h_price is not None:
+            write_note += f", ${write_1h_price}/1M cache write (1h)"
         threshold = model.get("long_context_threshold_tokens")
         rates = long_context_rates(model, (threshold or 0) + 1)
         long_note = (
@@ -1498,6 +1577,11 @@ def main(argv=None):
                          help="Of the input tokens, how many this call "
                               "writes into the prompt cache (needs "
                               "--input-tokens)")
+    p_route.add_argument("--cache-write-ttl", choices=["5m", "1h"],
+                         default=None,
+                         help="Cache-write lifetime for this call: "
+                              "5m bills 1.25x input, 1h bills 2x "
+                              "(needs --cache-write-input-tokens)")
     p_route.add_argument("--reasoning-tokens", type=int, default=None,
                          help="Hidden thinking tokens on top of the "
                               "visible --output-tokens, billed at "
@@ -1561,6 +1645,11 @@ def main(argv=None):
                          help="Of the input tokens per task, how many "
                               "each call writes into the prompt cache "
                               "(needs --input-tokens)")
+    p_batch.add_argument("--cache-write-ttl", choices=["5m", "1h"],
+                         default=None,
+                         help="Cache-write lifetime per task: "
+                              "5m bills 1.25x input, 1h bills 2x "
+                              "(needs --cache-write-input-tokens)")
     p_batch.add_argument("--reasoning-tokens", type=int, default=None,
                          help="Hidden thinking tokens per task on "
                               "top of the visible --output-tokens, "
