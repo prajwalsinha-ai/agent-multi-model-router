@@ -20,6 +20,8 @@ Usage:
         --tokens 2000 --batch-api
     python3 router.py route --task "fix the typo in README" \
         --tokens 2000 --service-tier priority
+    python3 router.py route --task "fix the typo in README" \
+        --tokens 2000 --data-residency
     python3 router.py route --task "fix the typo in the README" \
         --input-tokens 80000 --cached-input-tokens 64000 \
         --cache-write-input-tokens 8000 --output-tokens 4000
@@ -138,6 +140,12 @@ def default_config():
         # the retrieved content then bills again as input tokens.
         # Set to null or 0 if your searches are free.
         "web_search_price_per_1k_usd": 10,
+        # Pinning inference to one geography costs more: OpenAI
+        # regional processing endpoints add a 10% uplift and
+        # Anthropic US-only inference (inference_geo) multiplies
+        # every token category by 1.1. Set to null or 1 if your
+        # provider charges no residency premium.
+        "data_residency_multiplier": 1.1,
     }
 
 
@@ -241,6 +249,15 @@ def validate_config(config):
     ):
         raise ValueError(
             "web_search_price_per_1k_usd must be a non-negative number"
+        )
+    residency = config.get("data_residency_multiplier", 1.1)
+    if residency is not None and (
+        isinstance(residency, bool)
+        or not isinstance(residency, (int, float))
+        or residency <= 0
+    ):
+        raise ValueError(
+            "data_residency_multiplier must be a positive number"
         )
     cap = config.get("max_tokens_per_request")
     if cap is not None and (
@@ -407,6 +424,14 @@ def web_search_cost(config, web_searches):
     return round(web_searches / 1000 * price, 6)
 
 
+def data_residency_multiplier(config):
+    """Configured residency uplift; missing means the usual 1.1x,
+    null means the provider charges no premium for pinning
+    inference to one geography."""
+    multiplier = config.get("data_residency_multiplier", 1.1)
+    return 1.0 if multiplier is None else multiplier
+
+
 def long_context_rates(entry, input_tokens):
     """(input, output) multipliers when a request crosses the
     model's long-context threshold, else None.
@@ -436,7 +461,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   output_tokens=None, cached_input_tokens=None,
                   batch_api=False, cache_write_input_tokens=None,
                   reasoning_tokens=None, service_tier=None,
-                  web_searches=None):
+                  web_searches=None, data_residency=False):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -476,7 +501,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     multiplier and output plus reasoning take the output one,
     before the batch and service-tier adjustments. Without a
     split the assumed half of tokens is the input judged against
-    the threshold. Returns 0.0 when tokens is unknown and
+    the threshold. data_residency multiplies the token cost by
+    data_residency_multiplier (1.1 by default): regional
+    processing and US-only inference bill about 10% over global
+    routing on every token category, cached reads and writes
+    included, while the flat web-search fee is not a token rate
+    and stays unchanged. Returns 0.0 when tokens is unknown and
     no searches are given; the estimate is a planning aid, not a
     bill."""
     if not tokens:
@@ -520,6 +550,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         cost *= 1 - batch_discount_percent(config) / 100
     if service_tier is not None:
         cost *= service_tier_multiplier(config, service_tier)
+    if data_residency:
+        cost *= data_residency_multiplier(config)
     return round(cost + web_search_cost(config, web_searches), 6)
 
 
@@ -545,7 +577,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           input_tokens=None, output_tokens=None,
           cached_input_tokens=None, batch_api=False,
           cache_write_input_tokens=None, reasoning_tokens=None,
-          service_tier=None, web_searches=None):
+          service_tier=None, web_searches=None,
+          data_residency=False):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -629,6 +662,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     model's own threshold, so a flat-priced cheap tier can save
     more than the headline rates suggest. The log records
     "long_context" with the threshold and multipliers used.
+    data_residency: inference is pinned to one geography (a
+    regional processing endpoint, US-only inference_geo), so
+    the token cost takes data_residency_multiplier (1.1 by
+    default; see estimate_cost). The always-strong baseline
+    pays the same uplift, so the saving still isolates routing.
+    The log records "data_residency" and the multiplier used.
     """
     service_tier = normalise_service_tier(service_tier)
     if batch_api and service_tier not in (None, "standard"):
@@ -723,7 +762,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          cache_write_input_tokens=cache_write_input_tokens,
                          reasoning_tokens=reasoning_tokens,
                          service_tier=service_tier,
-                         web_searches=web_searches)
+                         web_searches=web_searches,
+                         data_residency=data_residency)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -732,7 +772,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                     cache_write_input_tokens),
                                 reasoning_tokens=reasoning_tokens,
                                 service_tier=service_tier,
-                                web_searches=web_searches)
+                                web_searches=web_searches,
+                                data_residency=data_residency)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -791,6 +832,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         ]
         record["long_context_input_multiplier"] = rates[0]
         record["long_context_output_multiplier"] = rates[1]
+    if data_residency:
+        record["data_residency"] = True
+        record["data_residency_multiplier"] = (
+            data_residency_multiplier(config)
+        )
     if web_searches is not None:
         record["web_searches"] = web_searches
         record["web_search_cost_usd"] = web_search_cost(
@@ -829,7 +875,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 input_tokens=None, output_tokens=None,
                 cached_input_tokens=None, batch_api=False,
                 cache_write_input_tokens=None, reasoning_tokens=None,
-                service_tier=None, web_searches=None):
+                service_tier=None, web_searches=None,
+                data_residency=False):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -896,7 +943,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                                cache_write_input_tokens),
                            reasoning_tokens=reasoning_tokens,
                            service_tier=service_tier,
-                           web_searches=web_searches)
+                           web_searches=web_searches,
+                           data_residency=data_residency)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -987,6 +1035,9 @@ def summarise(records):
         "batch_api_tasks": sum(
             1 for r in records if r.get("batch_api")
         ),
+        "data_residency_tasks": sum(
+            1 for r in records if r.get("data_residency")
+        ),
         "web_searches": sum(
             r.get("web_searches", 0) for r in records
         ),
@@ -1016,7 +1067,8 @@ def cmd_route(args):
                            args.cache_write_input_tokens),
                        reasoning_tokens=args.reasoning_tokens,
                        service_tier=args.service_tier,
-                       web_searches=args.web_searches)
+                       web_searches=args.web_searches,
+                       data_residency=args.data_residency)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1077,6 +1129,11 @@ def cmd_route(args):
             f"{record['long_context_input_multiplier']:g}x input / "
             f"{record['long_context_output_multiplier']:g}x output"
         )
+    if record.get("data_residency"):
+        print(
+            "data residency: inference pinned to one geography, "
+            f"{record['data_residency_multiplier']:g}x token rate"
+        )
     if record.get("web_searches"):
         print(
             f"web searches: {record['web_searches']} "
@@ -1115,7 +1172,8 @@ def cmd_route_batch(args):
                                  args.cache_write_input_tokens),
                              reasoning_tokens=args.reasoning_tokens,
                              service_tier=args.service_tier,
-                             web_searches=args.web_searches)
+                             web_searches=args.web_searches,
+                             data_residency=args.data_residency)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1194,6 +1252,11 @@ def cmd_stats(args):
         print(f"long-context tasks: {summary['long_context_tasks']}")
     if summary.get("batch_api_tasks"):
         print(f"batch API tasks: {summary['batch_api_tasks']}")
+    if summary.get("data_residency_tasks"):
+        print(
+            "data residency tasks: "
+            f"{summary['data_residency_tasks']}"
+        )
     if summary.get("web_searches"):
         print(
             f"web searches: {summary['web_searches']} "
@@ -1344,6 +1407,12 @@ def main(argv=None):
                               "priced per call on top of tokens "
                               "(web_search_price_per_1k_usd, $10 per "
                               "1,000 by default)")
+    p_route.add_argument("--data-residency", action="store_true",
+                         help="Price inference pinned to one "
+                              "geography (regional processing / "
+                              "US-only inference_geo) at "
+                              "data_residency_multiplier, 1.1x "
+                              "by default")
     p_route.add_argument("--override", choices=["cheap", "medium", "strong"],
                          default=None,
                          help="Force this model, ignoring the scored difficulty")
@@ -1400,6 +1469,11 @@ def main(argv=None):
                          help="Hosted web searches per task, priced "
                               "per call on top of tokens ($10 per "
                               "1,000 by default)")
+    p_batch.add_argument("--data-residency", action="store_true",
+                         help="Price every task with inference "
+                              "pinned to one geography at "
+                              "data_residency_multiplier, 1.1x "
+                              "by default")
     p_batch.add_argument("--dry-run", action="store_true",
                          help="Print the routing decisions without logging them")
     p_batch.add_argument("--config", default=DEFAULT_CONFIG)
