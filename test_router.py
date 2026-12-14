@@ -1378,6 +1378,106 @@ def test_cli_cache_write_and_models_price(tmp_path):
     assert "$0.3125/1M cache write" in out.stdout
 
 
+def test_estimate_cost_cache_write_1h_ttl_uses_1h_rate(config):
+    # Same call as the 5-minute write example, but the write is a
+    # one-hour cache: 8k write tokens at $0.50/1M (2x the $0.25
+    # input rate) instead of $0.3125, so $0.0126 not $0.0111.
+    cost = router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000,
+                                cache_write_input_tokens=8_000,
+                                cache_write_ttl="1h")
+    assert cost == 0.0126
+    # An explicit 5m lifetime keeps the short-lifetime price.
+    assert router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000,
+                                cache_write_input_tokens=8_000,
+                                cache_write_ttl="5m") == 0.0111
+    # No declared 1h price: 2x the input rate is assumed.
+    del config["models"]["cheap"][
+        "price_per_1m_cache_write_1h_input_usd"]
+    assert router.estimate_cost("cheap", 84_000, config,
+                                input_tokens=80_000,
+                                output_tokens=4_000,
+                                cached_input_tokens=64_000,
+                                cache_write_input_tokens=8_000,
+                                cache_write_ttl="1h") == 0.0126
+
+
+def test_route_with_cache_write_1h_ttl_logs_and_prices_it(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), input_tokens=80_000,
+                          output_tokens=4_000,
+                          cached_input_tokens=64_000,
+                          cache_write_input_tokens=8_000,
+                          cache_write_ttl="1h")
+    assert record["cache_write_ttl"] == "1h"
+    assert record["estimated_cost_usd"] == 0.0126
+    # Strong at the 1h write rate ($6/1M): $0.1512, so the saving
+    # is priced at the same lifetime on both sides.
+    assert record["saved_vs_strong_usd"] == 0.1386
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["by_cache_write_ttl"] == {"1h": 1}
+
+
+def test_cache_write_ttl_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    # A lifetime with no cache write prices nothing.
+    with pytest.raises(ValueError, match="cache-write-ttl needs"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000, cache_write_ttl="1h")
+    with pytest.raises(ValueError, match="cache_write_ttl must be"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000,
+                     cache_write_input_tokens=500,
+                     cache_write_ttl="12h")
+    assert router.read_log(str(log)) == []
+
+
+def test_cache_write_1h_price_bad_value_rejected(config):
+    config["models"]["cheap"][
+        "price_per_1m_cache_write_1h_input_usd"] = -1
+    with pytest.raises(ValueError, match="cache_write_1h_input"):
+        router.validate_config(config)
+
+
+def test_route_batch_with_cache_write_ttl(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README"], 0, config, str(log),
+        input_tokens=80_000, output_tokens=4_000,
+        cached_input_tokens=64_000, cache_write_input_tokens=8_000,
+        cache_write_ttl="1h")
+    assert result["failed"] == []
+    assert result["routed"][0]["estimated_cost_usd"] == 0.0126
+    with pytest.raises(ValueError, match="cache-write-ttl needs"):
+        router.route_batch(["fix the typo"], 0, config, str(log),
+                           cache_write_ttl="1h")
+
+
+def test_cli_cache_write_ttl_and_models_price(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README",
+               "--input-tokens", "80000",
+               "--cached-input-tokens", "64000",
+               "--cache-write-input-tokens", "8000",
+               "--cache-write-ttl", "1h",
+               "--output-tokens", "4000", "--log", str(log))
+    assert out.returncode == 0
+    assert "8000 cache write (1h)" in out.stdout
+    assert "estimated cost: $0.0126" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "cache-write TTLs: 1h 1" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert "$0.5/1M cache write (1h)" in out.stdout
+
+
 def test_estimate_cost_reasoning_billed_at_output_rate(config):
     # Cheap: 2k in x $0.25 + (1k visible + 4k reasoning) out x $1.25.
     assert router.estimate_cost(
