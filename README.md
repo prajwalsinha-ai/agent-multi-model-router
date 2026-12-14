@@ -257,6 +257,21 @@ estimated cost: $0.0067
 
 `--reasoning-tokens` sits on top of `--output-tokens`, so it needs that flag (visible and hidden output are never double-counted) and a negative count is refused with a clean error. Reasoning tokens count toward the token total, the per-request cap and the context window, and the batch-API discount stacks on them. The log records `reasoning_tokens`, `route-batch` takes the flag too, and `stats` totals reasoning tokens across the log, which is how you spot a tier quietly thinking its way through the budget.
 
+### Audio tokens
+
+Voice models do not bill speech at text rates: a flagship realtime model lists $32 per 1M audio input tokens and $64 per 1M audio output against $4 per 1M text input, so a voice call priced as plain text understates its cost several times over. Say how much of the input and visible output is audio and those parts are priced at the audio rates:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --input-tokens 10000 --audio-input-tokens 8000 --output-tokens 2000 --audio-output-tokens 1000
+```
+
+```text
+tokens: 10000 in (8000 audio) / 2000 out (1000 audio)
+estimated cost: $0.0227
+```
+
+Audio input is a subset of `--input-tokens`, disjoint from cached reads and cache writes, and audio output is a subset of the visible `--output-tokens` (never of reasoning); counts without their parent, past it, or negative are refused with a clean error. Set each model's rates with `price_per_1m_audio_input_usd` and `price_per_1m_audio_output_usd` in `router.json` (the shipped values are 8x the input price and 4x the output price); a model without them is assumed to bill audio at those multiples. The always-strong baseline pays its own audio rates, so the saving still isolates routing. The log records `audio_input_tokens` and `audio_output_tokens`, `route-batch` takes both flags, `models` lists each declared audio price, and `stats` totals audio tokens in and out.
+
 ### Batch API pricing
 
 Work that can wait (translations, summaries, tagging, evaluations) can run on a provider's async batch lane instead of synchronously: OpenAI, Anthropic and Google all bill batch usage at about half the standard rate, in exchange for results within hours rather than seconds. Price a task that way with `--batch-api`:
@@ -270,7 +285,7 @@ batch API: async lane, 50% discount applied
 estimated cost: $0.0008
 ```
 
-The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write (including the one-hour lifetime) and reasoning-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
+The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
 
 ### Service tiers
 
@@ -425,7 +440,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-143 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime) and reasoning-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+149 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
