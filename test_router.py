@@ -1833,3 +1833,102 @@ def test_route_batch_data_residency(tmp_path, config):
     assert all(r["data_residency"] for r in result["routed"])
     assert all(r["estimated_cost_usd"] == 0.00165
                for r in result["routed"])
+
+
+def test_max_output_escalates_easy_task(tmp_path, config):
+    # Easy task, small input, but a 20k-token answer passes the
+    # cheap tier's 16384 output cap: cheapest stronger tier that
+    # can write it (medium, 65536), not straight to strong.
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=1000, output_tokens=20000)
+    assert record["difficulty"] == "easy"
+    assert record["model"] == "medium-model"
+    assert record["output_escalated_from"] == "cheap"
+    assert any("max output" in r for r in record["reasons"])
+    assert router.read_log(str(log))[0]["model"] == "medium-model"
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["output_escalated_tasks"] == 1
+    assert router.summarise([])["output_escalated_tasks"] == 0
+
+
+def test_max_output_counts_reasoning(tmp_path, config):
+    # Visible output alone fits the cheap cap; visible plus hidden
+    # reasoning does not, and reasoning counts against the cap.
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=1000, output_tokens=10000)
+    assert record["model"] == "cheap-model"
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=1000, output_tokens=10000,
+        reasoning_tokens=10000)
+    assert record["model"] == "medium-model"
+    assert record["output_escalated_from"] == "cheap"
+
+
+def test_max_output_left_alone_when_it_fits_or_unknown(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    # Exactly at the cap is allowed.
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=1000, output_tokens=16384)
+    assert record["model"] == "cheap-model"
+    assert "output_escalated_from" not in record
+    # No split: the answer size is unknown, so a big total alone
+    # never escalates for output.
+    record = router.route(
+        "fix the typo in the README", 400000, config, str(log))
+    assert record["model"] == "cheap-model"
+    # No cap declared: difficulty alone decides.
+    for model in config["models"].values():
+        model.pop("max_output_tokens", None)
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=1000, output_tokens=200000)
+    assert record["model"] == "cheap-model"
+
+
+def test_max_output_skips_tiers_and_refuses_when_none_fits(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    # 100k output passes cheap and medium caps, lands on strong.
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=1000, output_tokens=100000)
+    assert record["model"] == "strong-model"
+    assert record["output_escalated_from"] == "cheap"
+    # Past every cap: refused, nothing logged for that task.
+    with pytest.raises(ValueError, match="max output exceeded"):
+        router.route(
+            "fix the typo in the README", 0, config, str(log),
+            input_tokens=1000, output_tokens=200000)
+    assert len(router.read_log(str(log))) == 1
+
+
+def test_max_output_bad_value_rejected(config):
+    for bad in (0, -1, 1.5, "16k", True):
+        config["models"]["cheap"]["max_output_tokens"] = bad
+        with pytest.raises(ValueError, match="max_output_tokens"):
+            router.validate_config(config)
+    config["models"]["cheap"]["max_output_tokens"] = 16384
+    router.validate_config(config)
+
+
+def test_cli_max_output_escalation_stats_and_models(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README",
+               "--input-tokens", "1000",
+               "--output-tokens", "20000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "model: medium-model" in out.stdout
+    assert "max output: escalated from cheap tier" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "output-escalated tasks: 1" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert "16384 max output" in out.stdout
+    assert "128000 max output" in out.stdout
