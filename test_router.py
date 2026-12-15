@@ -2517,3 +2517,103 @@ def test_cli_vector_storage_batch_and_stats(tmp_path):
     assert summary["vector_store_billed_gb_days"] == 71
     assert summary["vector_storage_cost_usd"] == 7.1
     assert router.summarise([])["vector_store_billed_gb_days"] == 0
+
+
+def test_estimate_cost_image_tokens_use_image_rates(config):
+    # Cheap: 2k text in x $0.25 + 8k image in x $0.40 + 1k text
+    # out x $1.25 + 1k image out x $2.50, all per 1M.
+    cost = router.estimate_cost(
+        "cheap", 12_000, config, input_tokens=10_000,
+        output_tokens=2_000, image_input_tokens=8_000,
+        image_output_tokens=1_000)
+    assert cost == 0.00745
+    # No declared image prices: 1.6x input and 2x output assumed.
+    del config["models"]["cheap"]["price_per_1m_image_input_usd"]
+    del config["models"]["cheap"]["price_per_1m_image_output_usd"]
+    assert router.estimate_cost(
+        "cheap", 12_000, config, input_tokens=10_000,
+        output_tokens=2_000, image_input_tokens=8_000,
+        image_output_tokens=1_000) == 0.00745
+
+
+def test_route_with_image_tokens_logs_and_prices_them(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 0, config, str(log),
+        input_tokens=10_000, output_tokens=2_000,
+        image_input_tokens=8_000, image_output_tokens=1_000)
+    assert record["image_input_tokens"] == 8_000
+    assert record["image_output_tokens"] == 1_000
+    assert record["estimated_cost_usd"] == 0.00745
+    # Strong image rates ($4.80/$30 per 1M) price the baseline too.
+    assert record["saved_vs_strong_usd"] == 0.08195
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["image_input_tokens"] == 8_000
+    assert summary["image_output_tokens"] == 1_000
+
+
+def test_image_token_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(ValueError, match="image-input-tokens needs"):
+        router.route("fix the typo", 0, config, str(log),
+                     image_input_tokens=100)
+    with pytest.raises(ValueError, match="image-output-tokens needs"):
+        router.route("fix the typo", 0, config, str(log),
+                     image_output_tokens=100)
+    # Image input is disjoint from cached reads, writes and audio.
+    with pytest.raises(ValueError, match="cannot pass input_tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=1_000, audio_input_tokens=600,
+                     image_input_tokens=500)
+    # Image and audio output together cannot pass visible output.
+    with pytest.raises(ValueError, match="cannot pass output_tokens"):
+        router.route("fix the typo", 0, config, str(log),
+                     output_tokens=100, audio_output_tokens=60,
+                     image_output_tokens=60)
+    with pytest.raises(ValueError, match="must not be negative"):
+        router.route("fix the typo", 0, config, str(log),
+                     input_tokens=100, image_input_tokens=-1)
+    assert router.read_log(str(log)) == []
+
+
+def test_image_price_bad_value_rejected(config):
+    config["models"]["cheap"]["price_per_1m_image_input_usd"] = -1
+    with pytest.raises(ValueError, match="image_input"):
+        router.validate_config(config)
+    config = router.default_config()
+    config["models"]["cheap"]["price_per_1m_image_output_usd"] = "x"
+    with pytest.raises(ValueError, match="image_output"):
+        router.validate_config(config)
+
+
+def test_route_batch_with_image_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    result = router.route_batch(
+        ["fix the typo in the README"], 0, config, str(log),
+        input_tokens=10_000, output_tokens=2_000,
+        image_input_tokens=8_000, image_output_tokens=1_000)
+    assert result["failed"] == []
+    assert result["routed"][0]["estimated_cost_usd"] == 0.00745
+    with pytest.raises(ValueError, match="image-output-tokens needs"):
+        router.route_batch(["fix the typo"], 0, config, str(log),
+                           image_output_tokens=100)
+
+
+def test_cli_image_tokens_and_models_price(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README",
+               "--input-tokens", "10000",
+               "--image-input-tokens", "8000",
+               "--output-tokens", "2000",
+               "--image-output-tokens", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "tokens: 10000 in (8000 image) / 2000 out (1000 image)" \
+        in out.stdout
+    assert "estimated cost: $0.0075" in out.stdout
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "image tokens: 8000 in / 1000 out" in out.stdout
+    out = _cli(tmp_path, "models")
+    assert "$0.4/1M image input, $2.5/1M image output" in out.stdout
