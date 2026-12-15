@@ -159,6 +159,12 @@ def default_config():
         # the retrieved content then bills again as input tokens.
         # Set to null or 0 if your searches are free.
         "web_search_price_per_1k_usd": 10,
+        # Hosted file search (retrieval over your own documents)
+        # also bills per call on top of tokens: OpenAI lists
+        # $2.50 per 1,000 file search calls, and the retrieved
+        # chunks then bill again as input tokens. Set to null
+        # or 0 if your retrieval carries no per-call fee.
+        "file_search_price_per_1k_usd": 2.5,
         # Pinning inference to one geography costs more: OpenAI
         # regional processing endpoints add a 10% uplift and
         # Anthropic US-only inference (inference_geo) multiplies
@@ -281,6 +287,15 @@ def validate_config(config):
     ):
         raise ValueError(
             "web_search_price_per_1k_usd must be a non-negative number"
+        )
+    file_price = config.get("file_search_price_per_1k_usd", 2.5)
+    if file_price is not None and (
+        isinstance(file_price, bool)
+        or not isinstance(file_price, (int, float))
+        or file_price < 0
+    ):
+        raise ValueError(
+            "file_search_price_per_1k_usd must be a non-negative number"
         )
     residency = config.get("data_residency_multiplier", 1.1)
     if residency is not None and (
@@ -499,6 +514,18 @@ def web_search_cost(config, web_searches):
     return round(web_searches / 1000 * price, 6)
 
 
+def file_search_cost(config, file_searches):
+    """Flat per-call fee for hosted file searches, in USD.
+
+    Missing price means the usual $2.50 per 1,000 searches; null
+    means the provider does not charge per search.
+    """
+    price = config.get("file_search_price_per_1k_usd", 2.5)
+    if not file_searches or not price:
+        return 0.0
+    return round(file_searches / 1000 * price, 6)
+
+
 def data_residency_multiplier(config):
     """Configured residency uplift; missing means the usual 1.1x,
     null means the provider charges no premium for pinning
@@ -557,7 +584,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   reasoning_tokens=None, service_tier=None,
                   web_searches=None, data_residency=False,
                   cache_write_ttl=None, audio_input_tokens=None,
-                  audio_output_tokens=None):
+                  audio_output_tokens=None, file_searches=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -602,7 +629,11 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the fee is per search, not per token, so neither lane changes
     it, and it is owed even when the token count is unknown. The
     retrieved content still bills as input tokens, so count it in
-    input_tokens as well. A model declaring
+    input_tokens as well. file_searches adds the same kind of flat
+    per-call fee for hosted file search over your own documents
+    (see file_search_cost), also after the adjustments and also
+    owed with unknown tokens; count the retrieved chunks in
+    input_tokens too. A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
     rate, cached reads and writes included, takes the input
@@ -614,11 +645,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     processing and US-only inference bill about 10% over global
     routing on every token category, cached reads and writes
     included, while the flat web-search fee is not a token rate
-    and stays unchanged. Returns 0.0 when tokens is unknown and
-    no searches are given; the estimate is a planning aid, not a
-    bill."""
+    and stays unchanged, as do both flat search fees. Returns
+    0.0 when tokens is unknown and no searches are given; the
+    estimate is a planning aid, not a bill."""
     if not tokens:
-        return web_search_cost(config, web_searches)
+        return round(web_search_cost(config, web_searches)
+                     + file_search_cost(config, file_searches), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -678,7 +710,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         cost *= service_tier_multiplier(config, service_tier)
     if data_residency:
         cost *= data_residency_multiplier(config)
-    return round(cost + web_search_cost(config, web_searches), 6)
+    return round(cost + web_search_cost(config, web_searches)
+                 + file_search_cost(config, file_searches), 6)
 
 
 def month_spent(records, now=None):
@@ -705,7 +738,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           cache_write_input_tokens=None, reasoning_tokens=None,
           service_tier=None, web_searches=None,
           data_residency=False, cache_write_ttl=None,
-          audio_input_tokens=None, audio_output_tokens=None):
+          audio_input_tokens=None, audio_output_tokens=None,
+          file_searches=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -796,6 +830,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     the fee counts toward the monthly budget even when the token
     count is unknown. The log records "web_searches" and
     "web_search_cost_usd".
+    file_searches: how many hosted file searches over your own
+    documents the task will run, priced at
+    file_search_price_per_1k_usd ($2.50 per 1,000 by default) on
+    top of the token cost, with the same baseline and budget
+    treatment as web searches. The log records "file_searches"
+    and "file_search_cost_usd".
     A chosen model with a long_context_threshold_tokens the input
     passes re-rates the whole request (see long_context_rates);
     the always-strong baseline is judged against the strong
@@ -833,6 +873,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         or web_searches < 0
     ):
         raise ValueError("web_searches must be a non-negative whole number")
+    if file_searches is not None and (
+        isinstance(file_searches, bool)
+        or not isinstance(file_searches, int)
+        or file_searches < 0
+    ):
+        raise ValueError("file_searches must be a non-negative whole number")
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
     if override == "medium" and "medium" not in config.get("models", {}):
@@ -970,7 +1016,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          data_residency=data_residency,
                          cache_write_ttl=cache_write_ttl,
                          audio_input_tokens=audio_input_tokens,
-                         audio_output_tokens=audio_output_tokens)
+                         audio_output_tokens=audio_output_tokens,
+                         file_searches=file_searches)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -984,7 +1031,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 cache_write_ttl=cache_write_ttl,
                                 audio_input_tokens=audio_input_tokens,
                                 audio_output_tokens=(
-                                    audio_output_tokens))
+                                    audio_output_tokens),
+                                file_searches=file_searches)
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -1059,6 +1107,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["web_search_cost_usd"] = web_search_cost(
             config, web_searches
         )
+    if file_searches is not None:
+        record["file_searches"] = file_searches
+        record["file_search_cost_usd"] = file_search_cost(
+            config, file_searches
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1096,7 +1149,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 cache_write_input_tokens=None, reasoning_tokens=None,
                 service_tier=None, web_searches=None,
                 data_residency=False, cache_write_ttl=None,
-                audio_input_tokens=None, audio_output_tokens=None):
+                audio_input_tokens=None, audio_output_tokens=None,
+                file_searches=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1149,6 +1203,12 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
         or web_searches < 0
     ):
         raise ValueError("web_searches must be a non-negative whole number")
+    if file_searches is not None and (
+        isinstance(file_searches, bool)
+        or not isinstance(file_searches, int)
+        or file_searches < 0
+    ):
+        raise ValueError("file_searches must be a non-negative whole number")
     if audio_input_tokens is not None and (
         input_tokens is None or audio_input_tokens < 0
         or (cached_input_tokens or 0)
@@ -1191,7 +1251,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            data_residency=data_residency,
                            cache_write_ttl=cache_write_ttl,
                            audio_input_tokens=audio_input_tokens,
-                           audio_output_tokens=audio_output_tokens)
+                           audio_output_tokens=audio_output_tokens,
+                           file_searches=file_searches)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1307,6 +1368,12 @@ def summarise(records):
         "web_search_cost_usd": round(sum(
             r.get("web_search_cost_usd", 0.0) for r in records
         ), 4),
+        "file_searches": sum(
+            r.get("file_searches", 0) for r in records
+        ),
+        "file_search_cost_usd": round(sum(
+            r.get("file_search_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -1334,7 +1401,8 @@ def cmd_route(args):
                        data_residency=args.data_residency,
                        cache_write_ttl=args.cache_write_ttl,
                        audio_input_tokens=args.audio_input_tokens,
-                       audio_output_tokens=args.audio_output_tokens)
+                       audio_output_tokens=args.audio_output_tokens,
+                       file_searches=args.file_searches)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1423,7 +1491,14 @@ def cmd_route(args):
             f"web searches: {record['web_searches']} "
             f"(${record['web_search_cost_usd']:.4f} in search fees)"
         )
-    if args.tokens or "input_tokens" in record or record.get("web_searches"):
+    if record.get("file_searches"):
+        print(
+            f"file searches: {record['file_searches']} "
+            f"(${record['file_search_cost_usd']:.4f} in search fees)"
+        )
+    if (args.tokens or "input_tokens" in record
+            or record.get("web_searches")
+            or record.get("file_searches")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -1462,7 +1537,8 @@ def cmd_route_batch(args):
                              audio_input_tokens=(
                                  args.audio_input_tokens),
                              audio_output_tokens=(
-                                 args.audio_output_tokens))
+                                 args.audio_output_tokens),
+                             file_searches=args.file_searches)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1567,6 +1643,11 @@ def cmd_stats(args):
         print(
             f"web searches: {summary['web_searches']} "
             f"(${summary['web_search_cost_usd']:.4f} in search fees)"
+        )
+    if summary.get("file_searches"):
+        print(
+            f"file searches: {summary['file_searches']} "
+            f"(${summary['file_search_cost_usd']:.4f} in search fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -1748,6 +1829,12 @@ def main(argv=None):
                               "priced per call on top of tokens "
                               "(web_search_price_per_1k_usd, $10 per "
                               "1,000 by default)")
+    p_route.add_argument("--file-searches", type=int, default=None,
+                         help="Hosted file searches over your own "
+                              "documents this task will run, priced "
+                              "per call on top of tokens "
+                              "(file_search_price_per_1k_usd, $2.50 "
+                              "per 1,000 by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -1824,6 +1911,10 @@ def main(argv=None):
     p_batch.add_argument("--web-searches", type=int, default=None,
                          help="Hosted web searches per task, priced "
                               "per call on top of tokens ($10 per "
+                              "1,000 by default)")
+    p_batch.add_argument("--file-searches", type=int, default=None,
+                         help="Hosted file searches per task, priced "
+                              "per call on top of tokens ($2.50 per "
                               "1,000 by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
