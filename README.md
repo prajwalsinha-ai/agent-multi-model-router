@@ -317,6 +317,21 @@ estimated cost: $0.0315
 
 The rate is `web_search_price_per_1k_usd` in `router.json` (10 by default; set 14 for Gemini grounding, or `null`/`0` if your searches carry no per-call fee). The fee is flat per search, so the batch discount and service-tier multiplier change the token part only, and it is owed even when the token count is unknown, which also means it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone. Count the retrieved content in `--input-tokens` as well, since providers bill it as input. The log records `web_searches` and `web_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals searches and search fees.
 
+### File search fees
+
+Retrieval over your own documents bills per call too: OpenAI lists $2.50 per 1,000 hosted file search calls, and the retrieved chunks then bill again as input tokens. Count the searches a task will run with `--file-searches`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --file-searches 4
+```
+
+```text
+file searches: 4 ($0.0100 in search fees)
+estimated cost: $0.0115
+```
+
+The rate is `file_search_price_per_1k_usd` in `router.json` (2.5 by default; set `null`/`0` if your retrieval carries no per-call fee). Like the web-search fee it is flat per search, so the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the token count is unknown, and it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone, and web and file search fees stack when a task runs both. Count the retrieved chunks in `--input-tokens` as well, since providers bill them as input. The log records `file_searches` and `file_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals file searches and their fees.
+
 ### Data residency pricing
 
 Global routing is the cheap default. Pinning inference to one geography costs more: OpenAI regional processing endpoints add a 10% uplift, and Anthropic US-only inference (`inference_geo`) multiplies every token category, cache reads and writes included, by 1.1. Price a pinned task with `--data-residency`:
@@ -440,7 +455,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-149 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, batch-API discount, service-tier and web-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+155 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, batch-API discount, service-tier, web-search and file-search fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
