@@ -2234,3 +2234,127 @@ def test_cli_file_searches_batch_and_stats(tmp_path):
     assert summary["file_searches"] == 6
     assert summary["file_search_cost_usd"] == 0.015
     assert router.summarise([])["file_searches"] == 0
+
+
+def test_estimate_cost_code_execution_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 20 container minutes at
+    # the usual $0.09 per hour add $0.03.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        code_execution_minutes=20) == 0.0315
+    # A provider at Anthropic's $0.05 per hour can say so.
+    config["code_execution_price_per_hour_usd"] = 0.05
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        code_execution_minutes=60) == 0.0515
+    # Null or 0 means execution carries no container fee.
+    for free in (None, 0):
+        config["code_execution_price_per_hour_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            code_execution_minutes=20) == 0.0015
+    # No price declared at all keeps the usual $0.09 rate.
+    del config["code_execution_price_per_hour_usd"]
+    assert router.code_execution_cost(config, 60) == 0.09
+
+
+def test_code_execution_five_minute_minimum(config):
+    # Both providers bill a 5-minute minimum per session, so a
+    # 2-minute run pays for 5; no session bills nothing.
+    assert router.code_execution_billed_minutes(2) == 5
+    assert router.code_execution_billed_minutes(5) == 5
+    assert router.code_execution_billed_minutes(7.5) == 7.5
+    assert router.code_execution_billed_minutes(0) == 0
+    assert router.code_execution_billed_minutes(None) == 0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        code_execution_minutes=2) == 0.009
+
+
+def test_code_execution_fee_not_discounted_or_multiplied(config):
+    # The fee is per container minute, not per token: batch,
+    # priority and data residency change the token part only.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        code_execution_minutes=20) == 0.03075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        code_execution_minutes=20) == 0.033
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        code_execution_minutes=20) == 0.03165
+    # Search and container fees stack when a task runs both.
+    assert router.estimate_cost(
+        "cheap", 2000, config, file_searches=4,
+        code_execution_minutes=20) == 0.0415
+
+
+def test_route_code_execution_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), code_execution_minutes=2)
+    assert record["code_execution_minutes"] == 2
+    assert record["code_execution_billed_minutes"] == 5
+    assert record["code_execution_cost_usd"] == 0.0075
+    assert record["estimated_cost_usd"] == 0.009
+    # Strong baseline pays the same fee, so the saving is the
+    # plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "code_execution_minutes" not in plain
+
+
+def test_code_execution_fee_with_unknown_tokens(tmp_path, config):
+    # Container time bills even when tokens are unknown, and
+    # the fee counts toward the monthly budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("analyse the spreadsheet", 0, config,
+                          str(log), code_execution_minutes=20)
+    assert record["estimated_cost_usd"] == 0.03
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.025
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("analyse the spreadsheet", 0, config,
+                     str(log), code_execution_minutes=20)
+
+
+def test_code_execution_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "20", True):
+        with pytest.raises(ValueError, match="code_execution"):
+            router.route("fix the typo", 2000, config, str(log),
+                         code_execution_minutes=bad)
+        with pytest.raises(ValueError, match="code_execution"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), code_execution_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.09", True):
+        config["code_execution_price_per_hour_usd"] = bad_price
+        with pytest.raises(ValueError, match="code_execution_price"):
+            router.validate_config(config)
+
+
+def test_cli_code_execution_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--code-execution-minutes", "20", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "code execution: 20 minutes (20 billed, $0.0300 in " \
+        "container fees)" in out.stdout
+    assert "estimated cost: $0.0315" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--code-execution-minutes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "code execution: 22 minutes (25 billed, $0.0375 in " \
+        "container fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["code_execution_minutes"] == 22
+    assert summary["code_execution_billed_minutes"] == 25
+    assert summary["code_execution_cost_usd"] == 0.0375
+    assert router.summarise([])["code_execution_minutes"] == 0
