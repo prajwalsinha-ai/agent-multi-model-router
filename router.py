@@ -165,6 +165,13 @@ def default_config():
         # chunks then bill again as input tokens. Set to null
         # or 0 if your retrieval carries no per-call fee.
         "file_search_price_per_1k_usd": 2.5,
+        # Hosted code execution rents a container by time, not
+        # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
+        # ($0.09/hour, larger containers cost more) and Anthropic
+        # $0.05 per container-hour after a free allowance, both
+        # with a 5-minute minimum per session. Set to null or 0
+        # if execution is free or runs on your own machine.
+        "code_execution_price_per_hour_usd": 0.09,
         # Pinning inference to one geography costs more: OpenAI
         # regional processing endpoints add a 10% uplift and
         # Anthropic US-only inference (inference_geo) multiplies
@@ -296,6 +303,16 @@ def validate_config(config):
     ):
         raise ValueError(
             "file_search_price_per_1k_usd must be a non-negative number"
+        )
+    code_price = config.get("code_execution_price_per_hour_usd", 0.09)
+    if code_price is not None and (
+        isinstance(code_price, bool)
+        or not isinstance(code_price, (int, float))
+        or code_price < 0
+    ):
+        raise ValueError(
+            "code_execution_price_per_hour_usd must be a "
+            "non-negative number"
         )
     residency = config.get("data_residency_multiplier", 1.1)
     if residency is not None and (
@@ -526,6 +543,36 @@ def file_search_cost(config, file_searches):
     return round(file_searches / 1000 * price, 6)
 
 
+CODE_EXECUTION_MINIMUM_MINUTES = 5
+
+
+def code_execution_billed_minutes(code_execution_minutes):
+    """Minutes actually billed for one container session.
+
+    Both major providers bill a 5-minute minimum per session,
+    so a 1-minute run costs the same container time as a
+    5-minute one; no session at all bills nothing.
+    """
+    if not code_execution_minutes:
+        return 0
+    return max(CODE_EXECUTION_MINIMUM_MINUTES, code_execution_minutes)
+
+
+def code_execution_cost(config, code_execution_minutes):
+    """Container-time fee for hosted code execution, in USD.
+
+    Missing price means the usual $0.09 per hour (OpenAI's
+    $0.03 per 20-minute 1 GB session); null means execution
+    carries no container fee. The 5-minute minimum applies
+    before the rate (see code_execution_billed_minutes).
+    """
+    price = config.get("code_execution_price_per_hour_usd", 0.09)
+    billed = code_execution_billed_minutes(code_execution_minutes)
+    if not billed or not price:
+        return 0.0
+    return round(billed / 60 * price, 6)
+
+
 def data_residency_multiplier(config):
     """Configured residency uplift; missing means the usual 1.1x,
     null means the provider charges no premium for pinning
@@ -584,7 +631,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   reasoning_tokens=None, service_tier=None,
                   web_searches=None, data_residency=False,
                   cache_write_ttl=None, audio_input_tokens=None,
-                  audio_output_tokens=None, file_searches=None):
+                  audio_output_tokens=None, file_searches=None,
+                  code_execution_minutes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -633,7 +681,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     per-call fee for hosted file search over your own documents
     (see file_search_cost), also after the adjustments and also
     owed with unknown tokens; count the retrieved chunks in
-    input_tokens too. A model declaring
+    input_tokens too. code_execution_minutes adds the hosted
+    container fee (see code_execution_cost): code runs in a
+    rented sandbox billed by time with a 5-minute minimum, so
+    a short analysis job can cost more in container time than
+    in tokens. It is likewise flat, after the adjustments and
+    owed with unknown tokens. A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
     rate, cached reads and writes included, takes the input
@@ -645,12 +698,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     processing and US-only inference bill about 10% over global
     routing on every token category, cached reads and writes
     included, while the flat web-search fee is not a token rate
-    and stays unchanged, as do both flat search fees. Returns
-    0.0 when tokens is unknown and no searches are given; the
+    and stays unchanged, as do both flat search fees and the
+    container fee. Returns
+    0.0 when tokens is unknown and no searches or container
+    time are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
         return round(web_search_cost(config, web_searches)
-                     + file_search_cost(config, file_searches), 6)
+                     + file_search_cost(config, file_searches)
+                     + code_execution_cost(
+                         config, code_execution_minutes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -711,7 +768,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     if data_residency:
         cost *= data_residency_multiplier(config)
     return round(cost + web_search_cost(config, web_searches)
-                 + file_search_cost(config, file_searches), 6)
+                 + file_search_cost(config, file_searches)
+                 + code_execution_cost(
+                     config, code_execution_minutes), 6)
 
 
 def month_spent(records, now=None):
@@ -739,7 +798,7 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           service_tier=None, web_searches=None,
           data_residency=False, cache_write_ttl=None,
           audio_input_tokens=None, audio_output_tokens=None,
-          file_searches=None):
+          file_searches=None, code_execution_minutes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -836,6 +895,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     top of the token cost, with the same baseline and budget
     treatment as web searches. The log records "file_searches"
     and "file_search_cost_usd".
+    code_execution_minutes: how long the task will run code in
+    the provider's hosted container, priced at
+    code_execution_price_per_hour_usd ($0.09 per hour by
+    default) with a 5-minute minimum per session, with the
+    same baseline and budget treatment as the search fees.
+    The log records "code_execution_minutes", the billed
+    minutes after the minimum, and "code_execution_cost_usd".
     A chosen model with a long_context_threshold_tokens the input
     passes re-rates the whole request (see long_context_rates);
     the always-strong baseline is judged against the strong
@@ -879,6 +945,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         or file_searches < 0
     ):
         raise ValueError("file_searches must be a non-negative whole number")
+    if code_execution_minutes is not None and (
+        isinstance(code_execution_minutes, bool)
+        or not isinstance(code_execution_minutes, (int, float))
+        or code_execution_minutes < 0
+    ):
+        raise ValueError(
+            "code_execution_minutes must be a non-negative number"
+        )
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
     if override == "medium" and "medium" not in config.get("models", {}):
@@ -1017,7 +1091,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          cache_write_ttl=cache_write_ttl,
                          audio_input_tokens=audio_input_tokens,
                          audio_output_tokens=audio_output_tokens,
-                         file_searches=file_searches)
+                         file_searches=file_searches,
+                         code_execution_minutes=(
+                             code_execution_minutes))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1032,7 +1108,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 audio_input_tokens=audio_input_tokens,
                                 audio_output_tokens=(
                                     audio_output_tokens),
-                                file_searches=file_searches)
+                                file_searches=file_searches,
+                                code_execution_minutes=(
+                                    code_execution_minutes))
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -1112,6 +1190,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["file_search_cost_usd"] = file_search_cost(
             config, file_searches
         )
+    if code_execution_minutes is not None:
+        record["code_execution_minutes"] = code_execution_minutes
+        record["code_execution_billed_minutes"] = (
+            code_execution_billed_minutes(code_execution_minutes)
+        )
+        record["code_execution_cost_usd"] = code_execution_cost(
+            config, code_execution_minutes
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1150,7 +1236,7 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 service_tier=None, web_searches=None,
                 data_residency=False, cache_write_ttl=None,
                 audio_input_tokens=None, audio_output_tokens=None,
-                file_searches=None):
+                file_searches=None, code_execution_minutes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1209,6 +1295,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
         or file_searches < 0
     ):
         raise ValueError("file_searches must be a non-negative whole number")
+    if code_execution_minutes is not None and (
+        isinstance(code_execution_minutes, bool)
+        or not isinstance(code_execution_minutes, (int, float))
+        or code_execution_minutes < 0
+    ):
+        raise ValueError(
+            "code_execution_minutes must be a non-negative number"
+        )
     if audio_input_tokens is not None and (
         input_tokens is None or audio_input_tokens < 0
         or (cached_input_tokens or 0)
@@ -1252,7 +1346,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            cache_write_ttl=cache_write_ttl,
                            audio_input_tokens=audio_input_tokens,
                            audio_output_tokens=audio_output_tokens,
-                           file_searches=file_searches)
+                           file_searches=file_searches,
+                           code_execution_minutes=(
+                               code_execution_minutes))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1374,6 +1470,16 @@ def summarise(records):
         "file_search_cost_usd": round(sum(
             r.get("file_search_cost_usd", 0.0) for r in records
         ), 4),
+        "code_execution_minutes": round(sum(
+            r.get("code_execution_minutes", 0) for r in records
+        ), 4),
+        "code_execution_billed_minutes": round(sum(
+            r.get("code_execution_billed_minutes", 0)
+            for r in records
+        ), 4),
+        "code_execution_cost_usd": round(sum(
+            r.get("code_execution_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -1402,7 +1508,9 @@ def cmd_route(args):
                        cache_write_ttl=args.cache_write_ttl,
                        audio_input_tokens=args.audio_input_tokens,
                        audio_output_tokens=args.audio_output_tokens,
-                       file_searches=args.file_searches)
+                       file_searches=args.file_searches,
+                       code_execution_minutes=(
+                           args.code_execution_minutes))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1496,9 +1604,18 @@ def cmd_route(args):
             f"file searches: {record['file_searches']} "
             f"(${record['file_search_cost_usd']:.4f} in search fees)"
         )
+    if record.get("code_execution_minutes"):
+        print(
+            "code execution: "
+            f"{record['code_execution_minutes']:g} minutes "
+            f"({record['code_execution_billed_minutes']:g} billed, "
+            f"${record['code_execution_cost_usd']:.4f} in "
+            "container fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
-            or record.get("file_searches")):
+            or record.get("file_searches")
+            or record.get("code_execution_minutes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -1538,7 +1655,9 @@ def cmd_route_batch(args):
                                  args.audio_input_tokens),
                              audio_output_tokens=(
                                  args.audio_output_tokens),
-                             file_searches=args.file_searches)
+                             file_searches=args.file_searches,
+                             code_execution_minutes=(
+                                 args.code_execution_minutes))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1648,6 +1767,14 @@ def cmd_stats(args):
         print(
             f"file searches: {summary['file_searches']} "
             f"(${summary['file_search_cost_usd']:.4f} in search fees)"
+        )
+    if summary.get("code_execution_minutes"):
+        print(
+            "code execution: "
+            f"{summary['code_execution_minutes']:g} minutes "
+            f"({summary['code_execution_billed_minutes']:g} billed, "
+            f"${summary['code_execution_cost_usd']:.4f} in "
+            "container fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -1835,6 +1962,13 @@ def main(argv=None):
                               "per call on top of tokens "
                               "(file_search_price_per_1k_usd, $2.50 "
                               "per 1,000 by default)")
+    p_route.add_argument("--code-execution-minutes", type=float,
+                         default=None,
+                         help="Minutes this task will run code in "
+                              "the hosted container, priced per "
+                              "hour with a 5-minute minimum "
+                              "(code_execution_price_per_hour_usd, "
+                              "$0.09 per hour by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -1916,6 +2050,12 @@ def main(argv=None):
                          help="Hosted file searches per task, priced "
                               "per call on top of tokens ($2.50 per "
                               "1,000 by default)")
+    p_batch.add_argument("--code-execution-minutes", type=float,
+                         default=None,
+                         help="Minutes per task running code in "
+                              "the hosted container, priced per "
+                              "hour with a 5-minute minimum "
+                              "($0.09 per hour by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
