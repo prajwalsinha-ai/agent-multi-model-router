@@ -272,6 +272,21 @@ estimated cost: $0.0227
 
 Audio input is a subset of `--input-tokens`, disjoint from cached reads and cache writes, and audio output is a subset of the visible `--output-tokens` (never of reasoning); counts without their parent, past it, or negative are refused with a clean error. Set each model's rates with `price_per_1m_audio_input_usd` and `price_per_1m_audio_output_usd` in `router.json` (the shipped values are 8x the input price and 4x the output price); a model without them is assumed to bill audio at those multiples. The always-strong baseline pays its own audio rates, so the saving still isolates routing. The log records `audio_input_tokens` and `audio_output_tokens`, `route-batch` takes both flags, `models` lists each declared audio price, and `stats` totals audio tokens in and out.
 
+### Image tokens
+
+Image models do not bill pictures at text rates: one current schedule lists $8 per 1M image input tokens and $30 per 1M image output against $5 per 1M text input, and a reference image on an edit bills as image input on top of the picture written back. Say how much of the input and visible output is image and those parts are priced at the image rates:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --input-tokens 10000 --image-input-tokens 8000 --output-tokens 2000 --image-output-tokens 1000
+```
+
+```text
+tokens: 10000 in (8000 image) / 2000 out (1000 image)
+estimated cost: $0.0075
+```
+
+Image input is a subset of `--input-tokens`, disjoint from cached reads, cache writes and audio, and image output is a subset of the visible `--output-tokens`, disjoint from audio output and never part of reasoning; counts without their parent, past it, or negative are refused with a clean error. Set each model's rates with `price_per_1m_image_input_usd` and `price_per_1m_image_output_usd` in `router.json` (the shipped values are 1.6x the input price and 2x the output price); a model without them is assumed to bill image tokens at those multiples. The always-strong baseline pays its own image rates, so the saving still isolates routing. The log records `image_input_tokens` and `image_output_tokens`, `route-batch` takes both flags, `models` lists each declared image price, and `stats` totals image tokens in and out.
+
 ### Batch API pricing
 
 Work that can wait (translations, summaries, tagging, evaluations) can run on a provider's async batch lane instead of synchronously: OpenAI, Anthropic and Google all bill batch usage at about half the standard rate, in exchange for results within hours rather than seconds. Price a task that way with `--batch-api`:
@@ -285,7 +300,7 @@ batch API: async lane, 50% discount applied
 estimated cost: $0.0008
 ```
 
-The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
+The discount is `batch_api_discount_percent` in `router.json` (50 by default; set it lower for a provider that discounts less, or `null`/`0` for no discount). It stacks with cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, and the always-strong baseline gets the same discount, so "saved vs always-strong" still measures the routing saving alone. The log records `batch_api` and the discount used, `route-batch` takes the flag for every task in the file, and `stats` counts batch API tasks. The router never chooses the batch lane for you: only you know whether the task can wait.
 
 ### Service tiers
 
@@ -485,7 +500,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-169 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, batch-API discount, service-tier, web-search, file-search, code-execution (including the five-minute minimum) and vector-storage fee pricing (including the free allowance), the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+175 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, code-execution (including the five-minute minimum) and vector-storage fee pricing (including the free allowance), the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
