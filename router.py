@@ -172,6 +172,16 @@ def default_config():
         # with a 5-minute minimum per session. Set to null or 0
         # if execution is free or runs on your own machine.
         "code_execution_price_per_hour_usd": 0.09,
+        # Hosted file search has a second meter besides the
+        # per-call fee: the vector store holding your parsed
+        # chunks and embeddings rents by size and time.
+        # OpenAI lists $0.10 per GB per day with the first
+        # 1 GB across all stores free, billed whether or not
+        # anyone searches. Set the price to null or 0 if
+        # storage is free, and the free allowance to 0 if
+        # your provider gives none.
+        "vector_storage_price_per_gb_day_usd": 0.10,
+        "vector_storage_free_gb": 1,
         # Pinning inference to one geography costs more: OpenAI
         # regional processing endpoints add a 10% uplift and
         # Anthropic US-only inference (inference_geo) multiplies
@@ -314,6 +324,17 @@ def validate_config(config):
             "code_execution_price_per_hour_usd must be a "
             "non-negative number"
         )
+    for field, usual in (
+        ("vector_storage_price_per_gb_day_usd", 0.10),
+        ("vector_storage_free_gb", 1),
+    ):
+        value = config.get(field, usual)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or value < 0
+        ):
+            raise ValueError(f"{field} must be a non-negative number")
     residency = config.get("data_residency_multiplier", 1.1)
     if residency is not None and (
         isinstance(residency, bool)
@@ -573,6 +594,36 @@ def code_execution_cost(config, code_execution_minutes):
     return round(billed / 60 * price, 6)
 
 
+def vector_store_billed_gb(config, vector_store_gb):
+    """GB actually billed for hosted vector storage.
+
+    The free allowance (1 GB by default, across all stores)
+    comes off first, so a small store bills nothing and a
+    store at exactly the allowance still bills nothing.
+    Null free_gb means the provider gives no allowance.
+    """
+    if not vector_store_gb:
+        return 0
+    free = config.get("vector_storage_free_gb", 1)
+    return round(max(0, vector_store_gb - (free or 0)), 6)
+
+
+def vector_storage_cost(config, vector_store_gb,
+                        vector_store_days=None):
+    """Storage rent for a hosted vector store, in USD.
+
+    Missing price means the usual $0.10 per GB per day; null
+    means storage carries no rent. Days defaults to one, so
+    a bare size prices a single day of keeping the index.
+    """
+    price = config.get("vector_storage_price_per_gb_day_usd", 0.10)
+    billed = vector_store_billed_gb(config, vector_store_gb)
+    days = 1 if vector_store_days is None else vector_store_days
+    if not billed or not days or not price:
+        return 0.0
+    return round(billed * days * price, 6)
+
+
 def data_residency_multiplier(config):
     """Configured residency uplift; missing means the usual 1.1x,
     null means the provider charges no premium for pinning
@@ -632,7 +683,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   web_searches=None, data_residency=False,
                   cache_write_ttl=None, audio_input_tokens=None,
                   audio_output_tokens=None, file_searches=None,
-                  code_execution_minutes=None):
+                  code_execution_minutes=None,
+                  vector_store_gb=None, vector_store_days=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -686,7 +738,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     rented sandbox billed by time with a 5-minute minimum, so
     a short analysis job can cost more in container time than
     in tokens. It is likewise flat, after the adjustments and
-    owed with unknown tokens. A model declaring
+    owed with unknown tokens. vector_store_gb with
+    vector_store_days adds the vector-storage rent (see
+    vector_storage_cost): the index behind file search bills
+    per GB per day after a free allowance whether or not it
+    is searched, so a retrieval task can carry a month of
+    rent on top of its calls. It is likewise flat, after the
+    adjustments and owed with unknown tokens. A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
     rate, cached reads and writes included, takes the input
@@ -699,15 +757,18 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     routing on every token category, cached reads and writes
     included, while the flat web-search fee is not a token rate
     and stays unchanged, as do both flat search fees and the
-    container fee. Returns
-    0.0 when tokens is unknown and no searches or container
-    time are given; the
+    container fee and the storage rent. Returns
+    0.0 when tokens is unknown and no searches, container
+    time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
         return round(web_search_cost(config, web_searches)
                      + file_search_cost(config, file_searches)
                      + code_execution_cost(
-                         config, code_execution_minutes), 6)
+                         config, code_execution_minutes)
+                     + vector_storage_cost(
+                         config, vector_store_gb,
+                         vector_store_days), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -770,7 +831,10 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     return round(cost + web_search_cost(config, web_searches)
                  + file_search_cost(config, file_searches)
                  + code_execution_cost(
-                     config, code_execution_minutes), 6)
+                     config, code_execution_minutes)
+                 + vector_storage_cost(
+                     config, vector_store_gb,
+                     vector_store_days), 6)
 
 
 def month_spent(records, now=None):
@@ -798,7 +862,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           service_tier=None, web_searches=None,
           data_residency=False, cache_write_ttl=None,
           audio_input_tokens=None, audio_output_tokens=None,
-          file_searches=None, code_execution_minutes=None):
+          file_searches=None, code_execution_minutes=None,
+          vector_store_gb=None, vector_store_days=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -902,6 +967,19 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     same baseline and budget treatment as the search fees.
     The log records "code_execution_minutes", the billed
     minutes after the minimum, and "code_execution_cost_usd".
+    vector_store_gb/vector_store_days: size of the hosted
+    vector store behind file search and how many days of
+    rent to attribute to this task, priced at
+    vector_storage_price_per_gb_day_usd ($0.10 per GB per
+    day by default) after the vector_storage_free_gb
+    allowance (1 GB by default), with the same baseline and
+    budget treatment as the other flat fees. Days defaults
+    to 1 and needs a size, since days alone rent nothing.
+    The allowance is account-wide, so pass the total across
+    stores and attribute a period's rent once, not to every
+    task that searches. The log records "vector_store_gb",
+    "vector_store_days", the billed GB after the allowance,
+    and "vector_storage_cost_usd".
     A chosen model with a long_context_threshold_tokens the input
     passes re-rates the whole request (see long_context_rates);
     the always-strong baseline is judged against the strong
@@ -952,6 +1030,27 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "code_execution_minutes must be a non-negative number"
+        )
+    if vector_store_gb is not None and (
+        isinstance(vector_store_gb, bool)
+        or not isinstance(vector_store_gb, (int, float))
+        or vector_store_gb < 0
+    ):
+        raise ValueError(
+            "vector_store_gb must be a non-negative number"
+        )
+    if vector_store_days is not None and (
+        isinstance(vector_store_days, bool)
+        or not isinstance(vector_store_days, (int, float))
+        or vector_store_days <= 0
+    ):
+        raise ValueError(
+            "vector_store_days must be a positive number"
+        )
+    if vector_store_days is not None and vector_store_gb is None:
+        raise ValueError(
+            "--vector-store-days needs --vector-store-gb: "
+            "days alone rent nothing"
         )
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -1093,7 +1192,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          audio_output_tokens=audio_output_tokens,
                          file_searches=file_searches,
                          code_execution_minutes=(
-                             code_execution_minutes))
+                             code_execution_minutes),
+                         vector_store_gb=vector_store_gb,
+                         vector_store_days=vector_store_days)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1110,7 +1211,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                     audio_output_tokens),
                                 file_searches=file_searches,
                                 code_execution_minutes=(
-                                    code_execution_minutes))
+                                    code_execution_minutes),
+                                vector_store_gb=vector_store_gb,
+                                vector_store_days=(
+                                    vector_store_days))
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -1198,6 +1302,17 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["code_execution_cost_usd"] = code_execution_cost(
             config, code_execution_minutes
         )
+    if vector_store_gb is not None:
+        record["vector_store_gb"] = vector_store_gb
+        record["vector_store_days"] = (
+            1 if vector_store_days is None else vector_store_days
+        )
+        record["vector_store_billed_gb"] = vector_store_billed_gb(
+            config, vector_store_gb
+        )
+        record["vector_storage_cost_usd"] = vector_storage_cost(
+            config, vector_store_gb, vector_store_days
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1236,7 +1351,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 service_tier=None, web_searches=None,
                 data_residency=False, cache_write_ttl=None,
                 audio_input_tokens=None, audio_output_tokens=None,
-                file_searches=None, code_execution_minutes=None):
+                file_searches=None, code_execution_minutes=None,
+                vector_store_gb=None, vector_store_days=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1303,6 +1419,27 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
         raise ValueError(
             "code_execution_minutes must be a non-negative number"
         )
+    if vector_store_gb is not None and (
+        isinstance(vector_store_gb, bool)
+        or not isinstance(vector_store_gb, (int, float))
+        or vector_store_gb < 0
+    ):
+        raise ValueError(
+            "vector_store_gb must be a non-negative number"
+        )
+    if vector_store_days is not None and (
+        isinstance(vector_store_days, bool)
+        or not isinstance(vector_store_days, (int, float))
+        or vector_store_days <= 0
+    ):
+        raise ValueError(
+            "vector_store_days must be a positive number"
+        )
+    if vector_store_days is not None and vector_store_gb is None:
+        raise ValueError(
+            "--vector-store-days needs --vector-store-gb: "
+            "days alone rent nothing"
+        )
     if audio_input_tokens is not None and (
         input_tokens is None or audio_input_tokens < 0
         or (cached_input_tokens or 0)
@@ -1348,7 +1485,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            audio_output_tokens=audio_output_tokens,
                            file_searches=file_searches,
                            code_execution_minutes=(
-                               code_execution_minutes))
+                               code_execution_minutes),
+                           vector_store_gb=vector_store_gb,
+                           vector_store_days=vector_store_days)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1480,6 +1619,14 @@ def summarise(records):
         "code_execution_cost_usd": round(sum(
             r.get("code_execution_cost_usd", 0.0) for r in records
         ), 4),
+        "vector_store_billed_gb_days": round(sum(
+            r.get("vector_store_billed_gb", 0)
+            * r.get("vector_store_days", 0)
+            for r in records
+        ), 4),
+        "vector_storage_cost_usd": round(sum(
+            r.get("vector_storage_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -1510,7 +1657,9 @@ def cmd_route(args):
                        audio_output_tokens=args.audio_output_tokens,
                        file_searches=args.file_searches,
                        code_execution_minutes=(
-                           args.code_execution_minutes))
+                           args.code_execution_minutes),
+                       vector_store_gb=args.vector_store_gb,
+                       vector_store_days=args.vector_store_days)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1612,10 +1761,20 @@ def cmd_route(args):
             f"${record['code_execution_cost_usd']:.4f} in "
             "container fees)"
         )
+    if record.get("vector_store_gb"):
+        print(
+            "vector storage: "
+            f"{record['vector_store_gb']:g} GB for "
+            f"{record['vector_store_days']:g} days "
+            f"({record['vector_store_billed_gb']:g} billed GB, "
+            f"${record['vector_storage_cost_usd']:.4f} in "
+            "storage fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
-            or record.get("code_execution_minutes")):
+            or record.get("code_execution_minutes")
+            or record.get("vector_store_gb")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -1657,7 +1816,10 @@ def cmd_route_batch(args):
                                  args.audio_output_tokens),
                              file_searches=args.file_searches,
                              code_execution_minutes=(
-                                 args.code_execution_minutes))
+                                 args.code_execution_minutes),
+                             vector_store_gb=args.vector_store_gb,
+                             vector_store_days=(
+                                 args.vector_store_days))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1775,6 +1937,13 @@ def cmd_stats(args):
             f"({summary['code_execution_billed_minutes']:g} billed, "
             f"${summary['code_execution_cost_usd']:.4f} in "
             "container fees)"
+        )
+    if summary.get("vector_store_billed_gb_days"):
+        print(
+            "vector storage: "
+            f"{summary['vector_store_billed_gb_days']:g} billed "
+            f"GB-days (${summary['vector_storage_cost_usd']:.4f} "
+            "in storage fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -1969,6 +2138,19 @@ def main(argv=None):
                               "hour with a 5-minute minimum "
                               "(code_execution_price_per_hour_usd, "
                               "$0.09 per hour by default)")
+    p_route.add_argument("--vector-store-gb", type=float,
+                         default=None,
+                         help="Size in GB of the hosted vector "
+                              "store behind file search, priced "
+                              "per GB per day after the free "
+                              "allowance "
+                              "(vector_storage_price_per_gb_day_usd, "
+                              "$0.10 per GB per day by default)")
+    p_route.add_argument("--vector-store-days", type=float,
+                         default=None,
+                         help="Days of vector-storage rent to "
+                              "attribute to this task (default 1; "
+                              "needs --vector-store-gb)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -2056,6 +2238,18 @@ def main(argv=None):
                               "the hosted container, priced per "
                               "hour with a 5-minute minimum "
                               "($0.09 per hour by default)")
+    p_batch.add_argument("--vector-store-gb", type=float,
+                         default=None,
+                         help="Size in GB of the hosted vector "
+                              "store behind file search, priced "
+                              "per GB per day after the free "
+                              "allowance ($0.10 per GB per day "
+                              "by default)")
+    p_batch.add_argument("--vector-store-days", type=float,
+                         default=None,
+                         help="Days of vector-storage rent per "
+                              "task (default 1; needs "
+                              "--vector-store-gb)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
