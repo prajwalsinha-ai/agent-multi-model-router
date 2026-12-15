@@ -2358,3 +2358,162 @@ def test_cli_code_execution_batch_and_stats(tmp_path):
     assert summary["code_execution_billed_minutes"] == 25
     assert summary["code_execution_cost_usd"] == 0.0375
     assert router.summarise([])["code_execution_minutes"] == 0
+
+
+def test_estimate_cost_vector_storage_rent(config):
+    # Cheap at 2000 tokens is $0.0015; an 11 GB store for 30
+    # days bills 10 GB after the 1 GB free allowance at
+    # $0.10 per GB per day, so $30 of rent.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        vector_store_gb=11, vector_store_days=30) == 30.0015
+    # Days defaults to one day of rent.
+    assert router.estimate_cost(
+        "cheap", 2000, config, vector_store_gb=11) == 1.0015
+    # A provider with cheaper storage and no free allowance
+    # can say so.
+    config["vector_storage_price_per_gb_day_usd"] = 0.025
+    config["vector_storage_free_gb"] = 0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        vector_store_gb=10, vector_store_days=4) == 1.0015
+    # Null price means storage carries no rent.
+    config["vector_storage_price_per_gb_day_usd"] = None
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        vector_store_gb=10, vector_store_days=4) == 0.0015
+    # No keys declared at all keeps the usual rate and
+    # allowance.
+    del config["vector_storage_price_per_gb_day_usd"]
+    del config["vector_storage_free_gb"]
+    assert router.vector_storage_cost(config, 11, 30) == 30.0
+
+
+def test_vector_storage_free_allowance(config):
+    # The first GB is free: at or under it bills nothing,
+    # and only the excess rents.
+    assert router.vector_store_billed_gb(config, 0.5) == 0
+    assert router.vector_store_billed_gb(config, 1) == 0
+    assert router.vector_store_billed_gb(config, 3.5) == 2.5
+    assert router.vector_store_billed_gb(config, 0) == 0
+    assert router.vector_store_billed_gb(config, None) == 0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        vector_store_gb=1, vector_store_days=30) == 0.0015
+    # Null free allowance means every GB rents.
+    config["vector_storage_free_gb"] = None
+    assert router.vector_store_billed_gb(config, 11) == 11
+
+
+def test_vector_storage_not_discounted_or_multiplied(config):
+    # Rent is per GB-day, not per token: batch, priority and
+    # data residency change the token part only.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        vector_store_gb=11) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        vector_store_gb=11) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        vector_store_gb=11) == 1.00165
+    # File-search calls, container time and storage rent
+    # stack: they are three separate meters.
+    assert router.estimate_cost(
+        "cheap", 2000, config, file_searches=4,
+        code_execution_minutes=20,
+        vector_store_gb=11) == 1.0415
+
+
+def test_route_vector_storage_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), vector_store_gb=11,
+                          vector_store_days=30)
+    assert record["vector_store_gb"] == 11
+    assert record["vector_store_days"] == 30
+    assert record["vector_store_billed_gb"] == 10
+    assert record["vector_storage_cost_usd"] == 30.0
+    assert record["estimated_cost_usd"] == 30.0015
+    # Strong baseline pays the same rent, so the saving is
+    # the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "vector_store_gb" not in plain
+    # A bare size attributes one day.
+    one_day = router.route("fix the typo in the README", 2000,
+                           config, str(log), vector_store_gb=2)
+    assert one_day["vector_store_days"] == 1
+    assert one_day["vector_storage_cost_usd"] == 0.1
+
+
+def test_vector_storage_with_unknown_tokens(tmp_path, config):
+    # Rent bills whether or not the store is searched, and
+    # it counts toward the monthly budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("answer from the handbook", 0, config,
+                          str(log), vector_store_gb=11)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("answer from the handbook", 0, config,
+                     str(log), vector_store_gb=11)
+
+
+def test_vector_storage_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "11", True):
+        with pytest.raises(ValueError, match="vector_store_gb"):
+            router.route("fix the typo", 2000, config, str(log),
+                         vector_store_gb=bad)
+        with pytest.raises(ValueError, match="vector_store_gb"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), vector_store_gb=bad)
+    for bad_days in (0, -1, "30", True):
+        with pytest.raises(ValueError, match="vector_store_days"):
+            router.route("fix the typo", 2000, config, str(log),
+                         vector_store_gb=11,
+                         vector_store_days=bad_days)
+    # Days without a size rent nothing and are refused.
+    with pytest.raises(ValueError, match="vector-store-days"):
+        router.route("fix the typo", 2000, config, str(log),
+                     vector_store_days=30)
+    with pytest.raises(ValueError, match="vector-store-days"):
+        router.route_batch(["fix the typo"], 2000, config,
+                           str(log), vector_store_days=30)
+    assert router.read_log(str(log)) == []
+    for field in ("vector_storage_price_per_gb_day_usd",
+                  "vector_storage_free_gb"):
+        for bad_value in (-1, "0.10", True):
+            config[field] = bad_value
+            with pytest.raises(ValueError, match=field):
+                router.validate_config(config)
+        config[field] = None
+        router.validate_config(config)
+
+
+def test_cli_vector_storage_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--vector-store-gb", "11",
+               "--vector-store-days", "7", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "vector storage: 11 GB for 7 days (10 billed GB, " \
+        "$7.0000 in storage fees)" in out.stdout
+    assert "estimated cost: $7.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--vector-store-gb", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "vector storage: 71 billed GB-days ($7.1000 in " \
+        "storage fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["vector_store_billed_gb_days"] == 71
+    assert summary["vector_storage_cost_usd"] == 7.1
+    assert router.summarise([])["vector_store_billed_gb_days"] == 0
