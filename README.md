@@ -347,6 +347,21 @@ estimated cost: $0.0315
 
 The rate is `code_execution_price_per_hour_usd` in `router.json` (0.09 by default; set 0.05 for Anthropic's rate, more for a larger container, or `null`/`0` if execution is free or runs on your own machine). A session under 5 minutes bills as 5, which the log shows as `code_execution_billed_minutes` next to the minutes you passed. Like the search fees it is flat per minute, so the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the token count is unknown, and it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone, and search and container fees stack when a task runs both. The log records `code_execution_minutes`, `code_execution_billed_minutes` and `code_execution_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals container minutes, billed minutes and their fees.
 
+### Vector storage fees
+
+File search has a second meter besides the per-call fee: the vector store holding your parsed chunks and embeddings rents by size and time, billed whether or not anyone searches. OpenAI lists $0.10 per GB per day with the first 1 GB across all stores free, so a 10 GB handbook index costs about $27 a month before a single search runs. Attribute a period of that rent to a task with `--vector-store-gb` and `--vector-store-days` (days defaults to 1):
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --vector-store-gb 11 --vector-store-days 7
+```
+
+```text
+vector storage: 11 GB for 7 days (10 billed GB, $7.0000 in storage fees)
+estimated cost: $7.0015
+```
+
+The rate is `vector_storage_price_per_gb_day_usd` in `router.json` (0.10 by default; set `null`/`0` if storage is free) and the allowance is `vector_storage_free_gb` (1 by default; set `0` or `null` if your provider gives none). Only the excess over the allowance rents. The allowance is account-wide, so pass the total across your stores, and attribute a period's rent once rather than to every task that searches, or the same index gets counted again and again. Like the other flat fees it is unchanged by the batch discount, service-tier multiplier and data-residency uplift, it is owed even when the token count is unknown, and it counts toward the monthly budget. The always-strong baseline pays the same rent, so the saving still measures routing alone, and file-search calls, container time and storage rent stack when a task carries all three. The log records `vector_store_gb`, `vector_store_days`, `vector_store_billed_gb` and `vector_storage_cost_usd`, `route-batch` takes the flags for every task in the file, and `stats` totals billed GB-days and their fees.
+
 ### Data residency pricing
 
 Global routing is the cheap default. Pinning inference to one geography costs more: OpenAI regional processing endpoints add a 10% uplift, and Anthropic US-only inference (`inference_geo`) multiplies every token category, cache reads and writes included, by 1.1. Price a pinned task with `--data-residency`:
@@ -470,7 +485,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-162 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, batch-API discount, service-tier, web-search, file-search and code-execution fee pricing (including the five-minute minimum), the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+169 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token and audio-token pricing, batch-API discount, service-tier, web-search, file-search, code-execution (including the five-minute minimum) and vector-storage fee pricing (including the free allowance), the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
