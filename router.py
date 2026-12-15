@@ -25,6 +25,9 @@ Usage:
     python3 router.py route --task "transcribe the call" \
         --input-tokens 10000 --audio-input-tokens 8000 \
         --output-tokens 2000 --audio-output-tokens 1000
+    python3 router.py route --task "edit the product photo" \
+        --input-tokens 10000 --image-input-tokens 8000 \
+        --output-tokens 2000 --image-output-tokens 1000
     python3 router.py route --task "fix the typo in the README" \
         --input-tokens 80000 --cached-input-tokens 64000 \
         --cache-write-input-tokens 8000 --output-tokens 4000
@@ -92,6 +95,8 @@ def default_config():
                 "price_per_1m_cache_write_1h_input_usd": 0.50,
                 "price_per_1m_audio_input_usd": 2.00,
                 "price_per_1m_audio_output_usd": 5.00,
+                "price_per_1m_image_input_usd": 0.40,
+                "price_per_1m_image_output_usd": 2.50,
                 # Max output is a separate limit from the context
                 # window: a model can read far more than it can
                 # write back in one response, and hidden reasoning
@@ -107,6 +112,8 @@ def default_config():
                 "price_per_1m_cache_write_1h_input_usd": 2.00,
                 "price_per_1m_audio_input_usd": 8.00,
                 "price_per_1m_audio_output_usd": 20.00,
+                "price_per_1m_image_input_usd": 1.60,
+                "price_per_1m_image_output_usd": 10.00,
                 "max_output_tokens": 65536,
             },
             "strong": {
@@ -118,6 +125,8 @@ def default_config():
                 "price_per_1m_cache_write_1h_input_usd": 6.00,
                 "price_per_1m_audio_input_usd": 24.00,
                 "price_per_1m_audio_output_usd": 60.00,
+                "price_per_1m_image_input_usd": 4.80,
+                "price_per_1m_image_output_usd": 30.00,
                 "max_output_tokens": 128000,
                 # Long-context cliff: past this many input tokens
                 # the whole request re-rates (see
@@ -206,7 +215,9 @@ def validate_config(config):
                       "price_per_1m_cache_write_input_usd",
                       "price_per_1m_cache_write_1h_input_usd",
                       "price_per_1m_audio_input_usd",
-                      "price_per_1m_audio_output_usd"):
+                      "price_per_1m_audio_output_usd",
+                      "price_per_1m_image_input_usd",
+                      "price_per_1m_image_output_usd"):
             price = model.get(field)
             if price is not None and (
                 isinstance(price, bool)
@@ -684,7 +695,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   cache_write_ttl=None, audio_input_tokens=None,
                   audio_output_tokens=None, file_searches=None,
                   code_execution_minutes=None,
-                  vector_store_gb=None, vector_store_days=None):
+                  vector_store_gb=None, vector_store_days=None,
+                  image_input_tokens=None, image_output_tokens=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -713,7 +725,18 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     against $4 text input), so a voice call priced as text
     understates its cost several times over. Audio input is
     disjoint from cached reads and writes; audio output is part
-    of the visible output, never of reasoning. reasoning_tokens are hidden thinking tokens on top of
+    of the visible output, never of reasoning.
+    image_input_tokens and image_output_tokens are the picture
+    parts of the input and visible output, priced at
+    price_per_1m_image_input_usd / price_per_1m_image_output_usd
+    when declared, else 1.6x the input rate and 2x the output
+    rate: image models bill image tokens apart from text (one
+    current schedule lists $8 per 1M image input and $30 image
+    output against $5 text input), so an image edit priced as
+    text understates its cost. Image input is disjoint from
+    cached reads, cache writes and audio; image output is
+    disjoint from audio output and never part of reasoning.
+    reasoning_tokens are hidden thinking tokens on top of
     the visible output, billed at the output rate (providers charge
     reasoning as output), so they are added to output_tokens here.
     With
@@ -777,6 +800,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         cache_write = cache_write_input_tokens or 0
         audio_in = audio_input_tokens or 0
         audio_out = audio_output_tokens or 0
+        image_in = image_input_tokens or 0
+        image_out = image_output_tokens or 0
         audio_in_price = entry.get(
             "price_per_1m_audio_input_usd",
             8.0 * entry["price_per_1m_input_usd"],
@@ -784,6 +809,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
         audio_out_price = entry.get(
             "price_per_1m_audio_output_usd",
             4.0 * entry["price_per_1m_output_usd"],
+        )
+        image_in_price = entry.get(
+            "price_per_1m_image_input_usd",
+            1.6 * entry["price_per_1m_input_usd"],
+        )
+        image_out_price = entry.get(
+            "price_per_1m_image_output_usd",
+            2.0 * entry["price_per_1m_output_usd"],
         )
         cached_price = entry.get(
             "price_per_1m_cached_input_usd",
@@ -800,16 +833,18 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                 1.25 * entry["price_per_1m_input_usd"],
             )
         input_cost = (
-            (in_tokens - cached - cache_write - audio_in)
+            (in_tokens - cached - cache_write - audio_in - image_in)
             / 1_000_000 * entry["price_per_1m_input_usd"]
             + cached / 1_000_000 * cached_price
             + cache_write / 1_000_000 * cache_write_price
             + audio_in / 1_000_000 * audio_in_price
+            + image_in / 1_000_000 * image_in_price
         )
         output_cost = (
-            (out_tokens - audio_out + (reasoning_tokens or 0))
+            (out_tokens - audio_out - image_out + (reasoning_tokens or 0))
             / 1_000_000 * entry["price_per_1m_output_usd"]
             + audio_out / 1_000_000 * audio_out_price
+            + image_out / 1_000_000 * image_out_price
         )
         effective_input = in_tokens
     else:
@@ -863,7 +898,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           data_residency=False, cache_write_ttl=None,
           audio_input_tokens=None, audio_output_tokens=None,
           file_searches=None, code_execution_minutes=None,
-          vector_store_gb=None, vector_store_days=None):
+          vector_store_gb=None, vector_store_days=None,
+          image_input_tokens=None, image_output_tokens=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -992,6 +1028,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     input plus cached reads and writes cannot pass the input,
     and audio output cannot pass the visible output. The log
     records both counts.
+    image_input_tokens/image_output_tokens: the picture parts
+    of the input and visible output, priced at the image rates
+    (see estimate_cost), with the same parent-count rules;
+    image input plus cached reads, cache writes and audio
+    cannot pass the input, and image plus audio output cannot
+    pass the visible output. The log records both counts.
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1126,6 +1168,38 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             raise ValueError(
                 "audio_output_tokens cannot pass output_tokens"
             )
+    if image_input_tokens is not None:
+        if input_tokens is None:
+            raise ValueError(
+                "--image-input-tokens needs --input-tokens: image "
+                "tokens are a subset of the input"
+            )
+        if image_input_tokens < 0:
+            raise ValueError("image_input_tokens must not be negative")
+        if (cached_input_tokens or 0) \
+                + (cache_write_input_tokens or 0) \
+                + (audio_input_tokens or 0) \
+                + image_input_tokens > input_tokens:
+            raise ValueError(
+                "cached, cache-write, audio and image input tokens "
+                "together cannot pass input_tokens"
+            )
+    if image_output_tokens is not None:
+        if output_tokens is None:
+            raise ValueError(
+                "--image-output-tokens needs --output-tokens: "
+                "image tokens are a subset of the visible output"
+            )
+        if image_output_tokens < 0:
+            raise ValueError(
+                "image_output_tokens must not be negative"
+            )
+        if (audio_output_tokens or 0) + image_output_tokens \
+                > output_tokens:
+            raise ValueError(
+                "audio and image output tokens together cannot "
+                "pass output_tokens"
+            )
     if reasoning_tokens is not None:
         if output_tokens is None:
             raise ValueError(
@@ -1194,7 +1268,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          code_execution_minutes=(
                              code_execution_minutes),
                          vector_store_gb=vector_store_gb,
-                         vector_store_days=vector_store_days)
+                         vector_store_days=vector_store_days,
+                         image_input_tokens=image_input_tokens,
+                         image_output_tokens=image_output_tokens)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1214,7 +1290,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                     code_execution_minutes),
                                 vector_store_gb=vector_store_gb,
                                 vector_store_days=(
-                                    vector_store_days))
+                                    vector_store_days),
+                                image_input_tokens=(
+                                    image_input_tokens),
+                                image_output_tokens=(
+                                    image_output_tokens))
     saved = round(strong_cost - cost, 6) if tokens else 0.0
 
     budget = config.get("monthly_budget_usd")
@@ -1258,6 +1338,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["audio_input_tokens"] = audio_input_tokens
     if audio_output_tokens is not None:
         record["audio_output_tokens"] = audio_output_tokens
+    if image_input_tokens is not None:
+        record["image_input_tokens"] = image_input_tokens
+    if image_output_tokens is not None:
+        record["image_output_tokens"] = image_output_tokens
     if reasoning_tokens is not None:
         record["reasoning_tokens"] = reasoning_tokens
     if batch_api:
@@ -1352,7 +1436,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 data_residency=False, cache_write_ttl=None,
                 audio_input_tokens=None, audio_output_tokens=None,
                 file_searches=None, code_execution_minutes=None,
-                vector_store_gb=None, vector_store_days=None):
+                vector_store_gb=None, vector_store_days=None,
+                image_input_tokens=None, image_output_tokens=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1458,6 +1543,26 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--audio-output-tokens needs --output-tokens and "
             "cannot pass it"
         )
+    if image_input_tokens is not None and (
+        input_tokens is None or image_input_tokens < 0
+        or (cached_input_tokens or 0)
+        + (cache_write_input_tokens or 0)
+        + (audio_input_tokens or 0)
+        + image_input_tokens > input_tokens
+    ):
+        raise ValueError(
+            "--image-input-tokens needs --input-tokens and, with "
+            "cached, cache-write and audio tokens, cannot pass it"
+        )
+    if image_output_tokens is not None and (
+        output_tokens is None or image_output_tokens < 0
+        or (audio_output_tokens or 0) + image_output_tokens
+        > output_tokens
+    ):
+        raise ValueError(
+            "--image-output-tokens needs --output-tokens and, "
+            "with audio output, cannot pass it"
+        )
     if reasoning_tokens is not None and (
         output_tokens is None or reasoning_tokens < 0
     ):
@@ -1487,7 +1592,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            code_execution_minutes=(
                                code_execution_minutes),
                            vector_store_gb=vector_store_gb,
-                           vector_store_days=vector_store_days)
+                           vector_store_days=vector_store_days,
+                           image_input_tokens=image_input_tokens,
+                           image_output_tokens=image_output_tokens)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1575,6 +1682,12 @@ def summarise(records):
         "audio_output_tokens": sum(
             r.get("audio_output_tokens", 0) for r in records
         ),
+        "image_input_tokens": sum(
+            r.get("image_input_tokens", 0) for r in records
+        ),
+        "image_output_tokens": sum(
+            r.get("image_output_tokens", 0) for r in records
+        ),
         "reasoning_tokens": sum(
             r.get("reasoning_tokens", 0) for r in records
         ),
@@ -1659,7 +1772,9 @@ def cmd_route(args):
                        code_execution_minutes=(
                            args.code_execution_minutes),
                        vector_store_gb=args.vector_store_gb,
-                       vector_store_days=args.vector_store_days)
+                       vector_store_days=args.vector_store_days,
+                       image_input_tokens=args.image_input_tokens,
+                       image_output_tokens=args.image_output_tokens)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1698,6 +1813,8 @@ def cmd_route(args):
             notes.append(f"{record['cached_input_tokens']} cached")
         if "audio_input_tokens" in record:
             notes.append(f"{record['audio_input_tokens']} audio")
+        if "image_input_tokens" in record:
+            notes.append(f"{record['image_input_tokens']} image")
         if "cache_write_input_tokens" in record:
             ttl_note = (
                 f" ({record['cache_write_ttl']})"
@@ -1711,9 +1828,15 @@ def cmd_route(args):
             f" + {record['reasoning_tokens']} reasoning"
             if "reasoning_tokens" in record else ""
         )
+        out_notes = []
+        if "audio_output_tokens" in record:
+            out_notes.append(
+                f"{record['audio_output_tokens']} audio")
+        if "image_output_tokens" in record:
+            out_notes.append(
+                f"{record['image_output_tokens']} image")
         audio_out_note = (
-            f" ({record['audio_output_tokens']} audio)"
-            if "audio_output_tokens" in record else ""
+            f" ({', '.join(out_notes)})" if out_notes else ""
         )
         print(
             f"tokens: {record['input_tokens']} in{cached_note} / "
@@ -1819,7 +1942,11 @@ def cmd_route_batch(args):
                                  args.code_execution_minutes),
                              vector_store_gb=args.vector_store_gb,
                              vector_store_days=(
-                                 args.vector_store_days))
+                                 args.vector_store_days),
+                             image_input_tokens=(
+                                 args.image_input_tokens),
+                             image_output_tokens=(
+                                 args.image_output_tokens))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -1897,6 +2024,12 @@ def cmd_stats(args):
         print(
             f"audio tokens: {summary['audio_input_tokens']} in / "
             f"{summary['audio_output_tokens']} out"
+        )
+    if summary.get("image_input_tokens") or summary.get(
+            "image_output_tokens"):
+        print(
+            f"image tokens: {summary['image_input_tokens']} in / "
+            f"{summary['image_output_tokens']} out"
         )
     if summary.get("reasoning_tokens"):
         print(f"reasoning tokens: {summary['reasoning_tokens']}")
@@ -2045,6 +2178,16 @@ def cmd_models(args):
             if audio_in_price is not None
             and audio_out_price is not None else ""
         )
+        image_in_price = model.get("price_per_1m_image_input_usd")
+        image_out_price = model.get(
+            "price_per_1m_image_output_usd"
+        )
+        image_note = (
+            f", ${image_in_price}/1M image input, "
+            f"${image_out_price}/1M image output"
+            if image_in_price is not None
+            and image_out_price is not None else ""
+        )
         threshold = model.get("long_context_threshold_tokens")
         rates = long_context_rates(model, (threshold or 0) + 1)
         long_note = (
@@ -2057,7 +2200,7 @@ def cmd_models(args):
             f"(${model['price_per_1m_input_usd']}/1M input"
             f"{cached_note}{write_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
-            f"{audio_note}{window_note}{output_note}{long_note})"
+            f"{audio_note}{image_note}{window_note}{output_note}{long_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
     return 0
@@ -2108,6 +2251,17 @@ def main(argv=None):
                          help="Of the visible output tokens, how "
                               "many are audio, priced at the "
                               "audio output rate (needs "
+                              "--output-tokens)")
+    p_route.add_argument("--image-input-tokens", type=int,
+                         default=None,
+                         help="Of the input tokens, how many are "
+                              "image, priced at the image input "
+                              "rate (needs --input-tokens)")
+    p_route.add_argument("--image-output-tokens", type=int,
+                         default=None,
+                         help="Of the visible output tokens, how "
+                              "many are image, priced at the "
+                              "image output rate (needs "
                               "--output-tokens)")
     p_route.add_argument("--batch-api", action="store_true",
                          help="Price this task at the async batch-API "
@@ -2212,6 +2366,16 @@ def main(argv=None):
                          default=None,
                          help="Of the visible output tokens per "
                               "task, how many are audio (needs "
+                              "--output-tokens)")
+    p_batch.add_argument("--image-input-tokens", type=int,
+                         default=None,
+                         help="Of the input tokens per task, how "
+                              "many are image (needs "
+                              "--input-tokens)")
+    p_batch.add_argument("--image-output-tokens", type=int,
+                         default=None,
+                         help="Of the visible output tokens per "
+                              "task, how many are image (needs "
                               "--output-tokens)")
     p_batch.add_argument("--batch-api", action="store_true",
                          help="Price every task at the async batch-API "
