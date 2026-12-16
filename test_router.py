@@ -2767,3 +2767,138 @@ def test_cli_cache_storage_batch_stats_and_models(tmp_path):
     assert router.summarise([])["cache_storage_token_hours"] == 0
     out = _cli(tmp_path, "models")
     assert "$0.75/1M cache storage/hour" in out.stdout
+
+
+def test_estimate_cost_request_fee_by_context_size(config):
+    # Cheap at 2000 tokens is $0.0015; the shipped Sonar-style
+    # schedule adds $5/$8/$12 per 1,000 requests at
+    # low/medium/high search context on top.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="low") == 0.0065
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="medium") == 0.0095
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="high") == 0.0135
+    # The strong tier pays its own, higher schedule.
+    assert router.request_fee_cost(config, "strong", "high") == 0.014
+    # No declared schedule: the Sonar schedule is assumed.
+    del config["models"]["cheap"]["request_fee_per_1k_usd"]
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="medium") == 0.0095
+    # A partial schedule prices its own sizes and falls back
+    # for the rest.
+    config["models"]["cheap"]["request_fee_per_1k_usd"] = {"low": 20}
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="low") == 0.0215
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="medium") == 0.0095
+    # Null schedule means no per-request fee.
+    config["models"]["cheap"]["request_fee_per_1k_usd"] = None
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        search_context_size="high") == 0.0015
+
+
+def test_request_fee_not_discounted_or_multiplied(config):
+    # The fee is per request, not per token: batch, priority
+    # and data residency change the token part only.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        search_context_size="medium") == 0.00875
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        search_context_size="medium") == 0.011
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        search_context_size="medium") == 0.00965
+
+
+def test_route_request_fee_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), search_context_size="medium")
+    assert record["search_context_size"] == "medium"
+    assert record["request_fee_cost_usd"] == 0.008
+    assert record["estimated_cost_usd"] == 0.0095
+    # Strong baseline pays its own fee ($0.010) plus $0.018 of
+    # tokens, so the cheap tier saves on the fee too.
+    assert record["saved_vs_strong_usd"] == 0.0185
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "search_context_size" not in plain
+    # The size is case-insensitive and logged canonically.
+    high = router.route("fix the typo in the README", 2000, config,
+                        str(log), search_context_size="HIGH")
+    assert high["search_context_size"] == "high"
+    assert high["estimated_cost_usd"] == 0.0135
+
+
+def test_request_fee_with_unknown_tokens(tmp_path, config):
+    # The fee bills however short the answer is, counts
+    # toward the monthly budget, and the saving against the
+    # strong tier's fee is real with no token count.
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), search_context_size="medium")
+    assert record["estimated_cost_usd"] == 0.008
+    assert record["saved_vs_strong_usd"] == 0.002
+    config["monthly_budget_usd"] = 0.005
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("fix the typo in the README", 0, config,
+                     str(log), search_context_size="medium")
+
+
+def test_request_fee_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in ("huge", 5, True, ""):
+        with pytest.raises(ValueError, match="search_context_size"):
+            router.route("fix the typo", 2000, config, str(log),
+                         search_context_size=bad)
+        with pytest.raises(ValueError, match="search_context_size"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), search_context_size=bad)
+    assert router.read_log(str(log)) == []
+    for bad_fees in (-1, "8", True, {"huge": 5}, {"low": -1},
+                     {"low": "5"}, {"low": True}):
+        config["models"]["cheap"]["request_fee_per_1k_usd"] = bad_fees
+        with pytest.raises(ValueError, match="request_fee"):
+            router.validate_config(config)
+    config["models"]["cheap"]["request_fee_per_1k_usd"] = None
+    router.validate_config(config)
+    config["models"]["cheap"]["request_fee_per_1k_usd"] = {"low": 0}
+    router.validate_config(config)
+
+
+def test_cli_request_fee_batch_stats_and_models(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--search-context-size", "medium",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "search context: medium ($0.0080 per-request fee)" \
+        in out.stdout
+    assert "estimated cost: $0.0095" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--search-context-size", "low",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "search context sizes: low 1, medium 1 " \
+        "($0.0130 in per-request fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["by_search_context_size"] == {
+        "low": 1, "medium": 1}
+    assert summary["request_fee_cost_usd"] == 0.013
+    assert router.summarise([])["by_search_context_size"] == {}
+    out = _cli(tmp_path, "models")
+    assert "request fee $5/$8/$12 per 1k requests" in out.stdout
