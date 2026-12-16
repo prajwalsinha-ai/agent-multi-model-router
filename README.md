@@ -347,6 +347,21 @@ estimated cost: $0.0115
 
 The rate is `file_search_price_per_1k_usd` in `router.json` (2.5 by default; set `null`/`0` if your retrieval carries no per-call fee). Like the web-search fee it is flat per search, so the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the token count is unknown, and it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone, and web and file search fees stack when a task runs both. Count the retrieved chunks in `--input-tokens` as well, since providers bill them as input. The log records `file_searches` and `file_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals file searches and their fees.
 
+### Rerank fees
+
+Retrieval is only half a RAG pipeline: a reranker then reorders the candidate chunks before they reach the model, and that bills per search too. Cohere lists $2.00 per 1,000 searches for its fast reranker and $2.50 for the pro one, where one search is a query plus up to 100 documents, and Google's Vertex ranking is $1.00 per 1,000 queries. On a short grounded answer the rerank fee can outweigh the tokens, so count the queries a task will rerank with `--rerank-searches`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --rerank-searches 5
+```
+
+```text
+rerank searches: 5 ($0.0100 in rerank fees)
+estimated cost: $0.0115
+```
+
+The rate is `rerank_price_per_1k_usd` in `router.json` (2.0 by default; set 2.5 for a pro reranker, 1.0 for Vertex ranking, or `null`/`0` if reranking is free or self-hosted). Like the search fees it is flat per search, so the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the token count is unknown, and it counts toward the monthly budget. The always-strong baseline pays the same fee, so the saving still measures routing alone, and file-search and rerank fees stack when a task runs both, since retrieval finds the candidates and reranking orders them. The log records `rerank_searches` and `rerank_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals rerank searches and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -530,7 +545,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-181 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) and cache-storage rent pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+193 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
