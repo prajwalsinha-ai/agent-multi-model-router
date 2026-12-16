@@ -392,6 +392,21 @@ estimated cost: $0.0765
 
 The rate is per model, `price_per_1m_cache_storage_hour_usd` in `router.json` (the shipped values are 3x each model's input price; a model without one is assumed to bill storage at that multiple, and `null`/`0` means implicit caching with no storage charge). Unlike the other flat fees the always-strong baseline pays the strong model's own storage rate, so keeping a cache on a cheap tier saves rent as well as tokens. The rent is unchanged by the batch discount, service-tier multiplier and data-residency uplift, it is owed even when the token count is unknown, and it counts toward the monthly budget. Attribute a period's rent once rather than to every task that reads the cache, or the same cache gets counted again and again. The log records `cache_storage_tokens`, `cache_storage_hours` and `cache_storage_cost_usd`, `route-batch` takes both flags, `models` lists each declared storage price, and `stats` totals cache token-hours and their rent.
 
+### Per-request fees
+
+Search-grounded models bill every request twice: once for tokens and once flat per call, scaled by how much web context the call pulls in. Perplexity's Sonar lists $5/$8/$12 per 1,000 requests at low/medium/high search context and Sonar Pro $6/$10/$14, charged however short the answer is, so on a short lookup the fee can outweigh the tokens several times over. Price a grounded task with `--search-context-size`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --search-context-size medium
+```
+
+```text
+search context: medium ($0.0080 per-request fee)
+estimated cost: $0.0095
+```
+
+The schedule is per model, `request_fee_per_1k_usd` in `router.json` by context size (the shipped cheap tier uses the Sonar schedule and the stronger tiers the Sonar Pro one; a model without a schedule falls back to Sonar's, a missing size falls back for that size alone, and `null` means no per-request fee). Unlike the other flat fees the always-strong baseline pays the strong model's own fee for the same context size, so a cheap tier saves on the fee as well as the tokens. The fee is unchanged by the batch discount, service-tier multiplier and data-residency uplift, it is owed even when the token count is unknown, and it counts toward the monthly budget. The log records `search_context_size` and `request_fee_cost_usd`, `route-batch` takes the flag for every task, `models` lists each declared schedule, and `stats` counts tasks per context size and totals their fees.
+
 ### Data residency pricing
 
 Global routing is the cheap default. Pinning inference to one geography costs more: OpenAI regional processing endpoints add a 10% uplift, and Anthropic US-only inference (`inference_geo`) multiplies every token category, cache reads and writes included, by 1.1. Price a pinned task with `--data-residency`:
