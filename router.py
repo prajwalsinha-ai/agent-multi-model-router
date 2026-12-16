@@ -97,6 +97,7 @@ def default_config():
                 "price_per_1m_audio_output_usd": 5.00,
                 "price_per_1m_image_input_usd": 0.40,
                 "price_per_1m_image_output_usd": 2.50,
+                "price_per_1m_cache_storage_hour_usd": 0.75,
                 # Max output is a separate limit from the context
                 # window: a model can read far more than it can
                 # write back in one response, and hidden reasoning
@@ -114,6 +115,7 @@ def default_config():
                 "price_per_1m_audio_output_usd": 20.00,
                 "price_per_1m_image_input_usd": 1.60,
                 "price_per_1m_image_output_usd": 10.00,
+                "price_per_1m_cache_storage_hour_usd": 3.00,
                 "max_output_tokens": 65536,
             },
             "strong": {
@@ -127,6 +129,7 @@ def default_config():
                 "price_per_1m_audio_output_usd": 60.00,
                 "price_per_1m_image_input_usd": 4.80,
                 "price_per_1m_image_output_usd": 30.00,
+                "price_per_1m_cache_storage_hour_usd": 9.00,
                 "max_output_tokens": 128000,
                 # Long-context cliff: past this many input tokens
                 # the whole request re-rates (see
@@ -217,7 +220,8 @@ def validate_config(config):
                       "price_per_1m_audio_input_usd",
                       "price_per_1m_audio_output_usd",
                       "price_per_1m_image_input_usd",
-                      "price_per_1m_image_output_usd"):
+                      "price_per_1m_image_output_usd",
+                      "price_per_1m_cache_storage_hour_usd"):
             price = model.get(field)
             if price is not None and (
                 isinstance(price, bool)
@@ -635,6 +639,32 @@ def vector_storage_cost(config, vector_store_gb,
     return round(billed * days * price, 6)
 
 
+def cache_storage_cost(config, model, cache_storage_tokens,
+                       cache_storage_hours=None):
+    """Rent for an explicit prompt cache, in USD.
+
+    Cached reads bill cheap, but an explicit cache object also
+    rents by size and time: Gemini lists $1.00 per 1M cached
+    tokens per hour on Flash models and $4.50 on Pro, whether
+    or not the cache is read, while implicit caching carries
+    no storage charge. The rate is per model
+    (price_per_1m_cache_storage_hour_usd); undeclared means
+    3x the input rate, null or 0 means storage is free.
+    Hours defaults to one.
+    """
+    if not cache_storage_tokens:
+        return 0.0
+    entry = config["models"][model]
+    price = entry.get(
+        "price_per_1m_cache_storage_hour_usd",
+        3.0 * entry["price_per_1m_input_usd"],
+    )
+    hours = 1 if cache_storage_hours is None else cache_storage_hours
+    if not price or not hours:
+        return 0.0
+    return round(cache_storage_tokens / 1_000_000 * hours * price, 6)
+
+
 def data_residency_multiplier(config):
     """Configured residency uplift; missing means the usual 1.1x,
     null means the provider charges no premium for pinning
@@ -696,7 +726,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   audio_output_tokens=None, file_searches=None,
                   code_execution_minutes=None,
                   vector_store_gb=None, vector_store_days=None,
-                  image_input_tokens=None, image_output_tokens=None):
+                  image_input_tokens=None, image_output_tokens=None,
+                  cache_storage_tokens=None,
+                  cache_storage_hours=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -767,6 +799,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     per GB per day after a free allowance whether or not it
     is searched, so a retrieval task can carry a month of
     rent on top of its calls. It is likewise flat, after the
+    adjustments and owed with unknown tokens.
+    cache_storage_tokens with cache_storage_hours adds the
+    explicit prompt-cache rent (see cache_storage_cost): the
+    cache object bills per token per hour on top of the cheap
+    cached reads, at the chosen model's own storage rate, so
+    keeping a large cache alive on a strong model costs far
+    more than on a cheap one. It is likewise flat, after the
     adjustments and owed with unknown tokens. A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -780,9 +819,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     routing on every token category, cached reads and writes
     included, while the flat web-search fee is not a token rate
     and stays unchanged, as do both flat search fees and the
-    container fee and the storage rent. Returns
-    0.0 when tokens is unknown and no searches, container
-    time or storage are given; the
+    container fee, the vector-storage rent and the cache
+    rent. Returns 0.0 when tokens is unknown and no searches,
+    container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
         return round(web_search_cost(config, web_searches)
@@ -791,7 +830,10 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                          config, code_execution_minutes)
                      + vector_storage_cost(
                          config, vector_store_gb,
-                         vector_store_days), 6)
+                         vector_store_days)
+                     + cache_storage_cost(
+                         config, model, cache_storage_tokens,
+                         cache_storage_hours), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -869,7 +911,10 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      config, code_execution_minutes)
                  + vector_storage_cost(
                      config, vector_store_gb,
-                     vector_store_days), 6)
+                     vector_store_days)
+                 + cache_storage_cost(
+                     config, model, cache_storage_tokens,
+                     cache_storage_hours), 6)
 
 
 def month_spent(records, now=None):
@@ -899,7 +944,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           audio_input_tokens=None, audio_output_tokens=None,
           file_searches=None, code_execution_minutes=None,
           vector_store_gb=None, vector_store_days=None,
-          image_input_tokens=None, image_output_tokens=None):
+          image_input_tokens=None, image_output_tokens=None,
+          cache_storage_tokens=None, cache_storage_hours=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1034,6 +1080,18 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     image input plus cached reads, cache writes and audio
     cannot pass the input, and image plus audio output cannot
     pass the visible output. The log records both counts.
+    cache_storage_tokens/cache_storage_hours: size of an
+    explicit prompt cache and how many hours of its rent to
+    attribute to this task, priced per model at
+    price_per_1m_cache_storage_hour_usd (3x the input rate
+    when undeclared, null/0 = free implicit caching), with
+    the same budget treatment as the other flat fees. Hours
+    defaults to 1 and needs a size. The always-strong
+    baseline pays the strong model's own storage rate, so a
+    cache kept on a cheap tier saves rent as well as tokens.
+    Attribute a period's rent once, not to every task that
+    reads the cache. The log records "cache_storage_tokens",
+    "cache_storage_hours" and "cache_storage_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1093,6 +1151,27 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         raise ValueError(
             "--vector-store-days needs --vector-store-gb: "
             "days alone rent nothing"
+        )
+    if cache_storage_tokens is not None and (
+        isinstance(cache_storage_tokens, bool)
+        or not isinstance(cache_storage_tokens, int)
+        or cache_storage_tokens < 0
+    ):
+        raise ValueError(
+            "cache_storage_tokens must be a non-negative whole number"
+        )
+    if cache_storage_hours is not None and (
+        isinstance(cache_storage_hours, bool)
+        or not isinstance(cache_storage_hours, (int, float))
+        or cache_storage_hours <= 0
+    ):
+        raise ValueError(
+            "cache_storage_hours must be a positive number"
+        )
+    if cache_storage_hours is not None and cache_storage_tokens is None:
+        raise ValueError(
+            "--cache-storage-hours needs --cache-storage-tokens: "
+            "hours alone rent nothing"
         )
     if override is not None and override not in ("cheap", "medium", "strong"):
         raise ValueError("override must be 'cheap', 'medium' or 'strong'")
@@ -1270,7 +1349,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          vector_store_gb=vector_store_gb,
                          vector_store_days=vector_store_days,
                          image_input_tokens=image_input_tokens,
-                         image_output_tokens=image_output_tokens)
+                         image_output_tokens=image_output_tokens,
+                         cache_storage_tokens=cache_storage_tokens,
+                         cache_storage_hours=cache_storage_hours)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1294,8 +1375,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 image_input_tokens=(
                                     image_input_tokens),
                                 image_output_tokens=(
-                                    image_output_tokens))
-    saved = round(strong_cost - cost, 6) if tokens else 0.0
+                                    image_output_tokens),
+                                cache_storage_tokens=(
+                                    cache_storage_tokens),
+                                cache_storage_hours=(
+                                    cache_storage_hours))
+    saved = round(strong_cost - cost, 6) if (
+        tokens or cache_storage_tokens) else 0.0
 
     budget = config.get("monthly_budget_usd")
     budget_warning = None
@@ -1397,6 +1483,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["vector_storage_cost_usd"] = vector_storage_cost(
             config, vector_store_gb, vector_store_days
         )
+    if cache_storage_tokens is not None:
+        record["cache_storage_tokens"] = cache_storage_tokens
+        record["cache_storage_hours"] = (
+            1 if cache_storage_hours is None else cache_storage_hours
+        )
+        record["cache_storage_cost_usd"] = cache_storage_cost(
+            config, model_key, cache_storage_tokens,
+            cache_storage_hours
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1437,7 +1532,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 audio_input_tokens=None, audio_output_tokens=None,
                 file_searches=None, code_execution_minutes=None,
                 vector_store_gb=None, vector_store_days=None,
-                image_input_tokens=None, image_output_tokens=None):
+                image_input_tokens=None, image_output_tokens=None,
+                cache_storage_tokens=None, cache_storage_hours=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1525,6 +1621,27 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--vector-store-days needs --vector-store-gb: "
             "days alone rent nothing"
         )
+    if cache_storage_tokens is not None and (
+        isinstance(cache_storage_tokens, bool)
+        or not isinstance(cache_storage_tokens, int)
+        or cache_storage_tokens < 0
+    ):
+        raise ValueError(
+            "cache_storage_tokens must be a non-negative whole number"
+        )
+    if cache_storage_hours is not None and (
+        isinstance(cache_storage_hours, bool)
+        or not isinstance(cache_storage_hours, (int, float))
+        or cache_storage_hours <= 0
+    ):
+        raise ValueError(
+            "cache_storage_hours must be a positive number"
+        )
+    if cache_storage_hours is not None and cache_storage_tokens is None:
+        raise ValueError(
+            "--cache-storage-hours needs --cache-storage-tokens: "
+            "hours alone rent nothing"
+        )
     if audio_input_tokens is not None and (
         input_tokens is None or audio_input_tokens < 0
         or (cached_input_tokens or 0)
@@ -1594,7 +1711,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            vector_store_gb=vector_store_gb,
                            vector_store_days=vector_store_days,
                            image_input_tokens=image_input_tokens,
-                           image_output_tokens=image_output_tokens)
+                           image_output_tokens=image_output_tokens,
+                           cache_storage_tokens=cache_storage_tokens,
+                           cache_storage_hours=cache_storage_hours)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1740,6 +1859,14 @@ def summarise(records):
         "vector_storage_cost_usd": round(sum(
             r.get("vector_storage_cost_usd", 0.0) for r in records
         ), 4),
+        "cache_storage_token_hours": round(sum(
+            r.get("cache_storage_tokens", 0)
+            * r.get("cache_storage_hours", 0)
+            for r in records
+        ), 4),
+        "cache_storage_cost_usd": round(sum(
+            r.get("cache_storage_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -1774,7 +1901,9 @@ def cmd_route(args):
                        vector_store_gb=args.vector_store_gb,
                        vector_store_days=args.vector_store_days,
                        image_input_tokens=args.image_input_tokens,
-                       image_output_tokens=args.image_output_tokens)
+                       image_output_tokens=args.image_output_tokens,
+                       cache_storage_tokens=args.cache_storage_tokens,
+                       cache_storage_hours=args.cache_storage_hours)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -1893,11 +2022,20 @@ def cmd_route(args):
             f"${record['vector_storage_cost_usd']:.4f} in "
             "storage fees)"
         )
+    if record.get("cache_storage_tokens"):
+        print(
+            "cache storage: "
+            f"{record['cache_storage_tokens']} tokens for "
+            f"{record['cache_storage_hours']:g} hours "
+            f"(${record['cache_storage_cost_usd']:.4f} in "
+            "cache rent)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
             or record.get("code_execution_minutes")
-            or record.get("vector_store_gb")):
+            or record.get("vector_store_gb")
+            or record.get("cache_storage_tokens")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -1946,7 +2084,11 @@ def cmd_route_batch(args):
                              image_input_tokens=(
                                  args.image_input_tokens),
                              image_output_tokens=(
-                                 args.image_output_tokens))
+                                 args.image_output_tokens),
+                             cache_storage_tokens=(
+                                 args.cache_storage_tokens),
+                             cache_storage_hours=(
+                                 args.cache_storage_hours))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -2078,6 +2220,13 @@ def cmd_stats(args):
             f"GB-days (${summary['vector_storage_cost_usd']:.4f} "
             "in storage fees)"
         )
+    if summary.get("cache_storage_token_hours"):
+        print(
+            "cache storage: "
+            f"{summary['cache_storage_token_hours']:g} token-hours "
+            f"(${summary['cache_storage_cost_usd']:.4f} in "
+            "cache rent)"
+        )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
             f"{tier} {count}"
@@ -2188,6 +2337,13 @@ def cmd_models(args):
             if image_in_price is not None
             and image_out_price is not None else ""
         )
+        cache_storage_price = model.get(
+            "price_per_1m_cache_storage_hour_usd"
+        )
+        cache_storage_note = (
+            f", ${cache_storage_price}/1M cache storage/hour"
+            if cache_storage_price is not None else ""
+        )
         threshold = model.get("long_context_threshold_tokens")
         rates = long_context_rates(model, (threshold or 0) + 1)
         long_note = (
@@ -2200,7 +2356,8 @@ def cmd_models(args):
             f"(${model['price_per_1m_input_usd']}/1M input"
             f"{cached_note}{write_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
-            f"{audio_note}{image_note}{window_note}{output_note}{long_note})"
+            f"{audio_note}{image_note}{cache_storage_note}"
+            f"{window_note}{output_note}{long_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
     return 0
@@ -2305,6 +2462,17 @@ def main(argv=None):
                          help="Days of vector-storage rent to "
                               "attribute to this task (default 1; "
                               "needs --vector-store-gb)")
+    p_route.add_argument("--cache-storage-tokens", type=int,
+                         default=None,
+                         help="Size in tokens of an explicit "
+                              "prompt cache, priced per 1M "
+                              "tokens per hour at the model's "
+                              "price_per_1m_cache_storage_hour_usd")
+    p_route.add_argument("--cache-storage-hours", type=float,
+                         default=None,
+                         help="Hours of cache-storage rent to "
+                              "attribute to this task (default "
+                              "1; needs --cache-storage-tokens)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -2414,6 +2582,16 @@ def main(argv=None):
                          help="Days of vector-storage rent per "
                               "task (default 1; needs "
                               "--vector-store-gb)")
+    p_batch.add_argument("--cache-storage-tokens", type=int,
+                         default=None,
+                         help="Size in tokens of an explicit "
+                              "prompt cache per task, priced "
+                              "per 1M tokens per hour")
+    p_batch.add_argument("--cache-storage-hours", type=float,
+                         default=None,
+                         help="Hours of cache-storage rent per "
+                              "task (default 1; needs "
+                              "--cache-storage-tokens)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
