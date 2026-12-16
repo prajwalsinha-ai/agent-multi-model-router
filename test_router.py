@@ -2902,3 +2902,108 @@ def test_cli_request_fee_batch_stats_and_models(tmp_path):
     assert router.summarise([])["by_search_context_size"] == {}
     out = _cli(tmp_path, "models")
     assert "request fee $5/$8/$12 per 1k requests" in out.stdout
+
+
+def test_estimate_cost_rerank_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 5 rerank searches at
+    # the usual $2.00 per 1,000 add $0.01.
+    assert router.estimate_cost(
+        "cheap", 2000, config, rerank_searches=5) == 0.0115
+    # A pro reranker at $2.50 per 1,000 can say so.
+    config["rerank_price_per_1k_usd"] = 2.5
+    assert router.estimate_cost(
+        "cheap", 2000, config, rerank_searches=5) == 0.014
+    # Null or 0 means reranking carries no per-search fee.
+    for free in (None, 0):
+        config["rerank_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config, rerank_searches=5) == 0.0015
+    # No price declared at all keeps the usual $2.00 rate.
+    del config["rerank_price_per_1k_usd"]
+    assert router.rerank_cost(config, 1000) == 2.0
+
+
+def test_rerank_fee_not_discounted_or_multiplied(config):
+    # The fee is per search, not per token: batch, priority
+    # and data residency change the token part only.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        rerank_searches=5) == 0.01075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        rerank_searches=5) == 0.013
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        rerank_searches=5) == 0.01165
+    # File search and rerank fees stack: retrieval finds the
+    # candidates, reranking orders them.
+    assert router.estimate_cost(
+        "cheap", 2000, config, file_searches=4,
+        rerank_searches=5) == 0.0215
+
+
+def test_route_rerank_searches_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), rerank_searches=5)
+    assert record["rerank_searches"] == 5
+    assert record["rerank_cost_usd"] == 0.01
+    assert record["estimated_cost_usd"] == 0.0115
+    # Strong baseline pays the same fee, so the saving is the
+    # plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "rerank_searches" not in plain
+
+
+def test_rerank_fee_with_unknown_tokens(tmp_path, config):
+    # Reranking bills per search even when tokens are
+    # unknown, and the fee counts toward the monthly budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("search the handbook", 0, config,
+                          str(log), rerank_searches=10)
+    assert record["estimated_cost_usd"] == 0.02
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.015
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("search the handbook", 0, config,
+                     str(log), rerank_searches=10)
+
+
+def test_rerank_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "5", True):
+        with pytest.raises(ValueError, match="rerank_searches"):
+            router.route("fix the typo", 2000, config, str(log),
+                         rerank_searches=bad)
+        with pytest.raises(ValueError, match="rerank_searches"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), rerank_searches=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "2", True):
+        config["rerank_price_per_1k_usd"] = bad_price
+        with pytest.raises(ValueError, match="rerank_price"):
+            router.validate_config(config)
+
+
+def test_cli_rerank_searches_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--rerank-searches", "5", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "rerank searches: 5 ($0.0100 in rerank fees)" in out.stdout
+    assert "estimated cost: $0.0115" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--rerank-searches", "5",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "rerank searches: 10 ($0.0200 in rerank fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["rerank_searches"] == 10
+    assert summary["rerank_cost_usd"] == 0.02
+    assert router.summarise([])["rerank_searches"] == 0
