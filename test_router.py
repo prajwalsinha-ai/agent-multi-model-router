@@ -2617,3 +2617,153 @@ def test_cli_image_tokens_and_models_price(tmp_path):
     assert "image tokens: 8000 in / 1000 out" in out.stdout
     out = _cli(tmp_path, "models")
     assert "$0.4/1M image input, $2.5/1M image output" in out.stdout
+
+
+def test_estimate_cost_cache_storage_rent(config):
+    # Cheap at 2000 tokens is $0.0015; a 100k-token explicit
+    # cache kept 2 hours rents at $0.75 per 1M tokens per
+    # hour, so $0.15 of rent on top.
+    assert router.estimate_cost(
+        "cheap", 2000, config, cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.1515
+    # Hours defaults to one hour of rent.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        cache_storage_tokens=100_000) == 0.0765
+    # The strong tier rents the same cache at its own rate.
+    assert router.cache_storage_cost(
+        config, "strong", 100_000, 2) == 1.8
+    # No declared storage price: 3x the input rate assumed.
+    del config["models"]["cheap"][
+        "price_per_1m_cache_storage_hour_usd"]
+    assert router.estimate_cost(
+        "cheap", 2000, config, cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.1515
+    # A declared rate (Gemini Flash lists $1.00) is used.
+    config["models"]["cheap"][
+        "price_per_1m_cache_storage_hour_usd"] = 1.0
+    assert router.estimate_cost(
+        "cheap", 2000, config, cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.2015
+    # Null price means implicit caching: no storage charge.
+    config["models"]["cheap"][
+        "price_per_1m_cache_storage_hour_usd"] = None
+    assert router.estimate_cost(
+        "cheap", 2000, config, cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.0015
+
+
+def test_cache_storage_not_discounted_or_multiplied(config):
+    # Rent is per token-hour, not per token read: batch,
+    # priority and data residency change the token part only.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.15075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.153
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        cache_storage_tokens=100_000,
+        cache_storage_hours=2) == 0.15165
+
+
+def test_route_cache_storage_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), cache_storage_tokens=100_000,
+                          cache_storage_hours=2)
+    assert record["cache_storage_tokens"] == 100_000
+    assert record["cache_storage_hours"] == 2
+    assert record["cache_storage_cost_usd"] == 0.15
+    assert record["estimated_cost_usd"] == 0.1515
+    # Strong baseline pays its own rent ($1.80) plus $0.018 of
+    # tokens, so keeping the cache on the cheap tier saves
+    # rent as well as tokens.
+    assert record["saved_vs_strong_usd"] == 1.6665
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "cache_storage_tokens" not in plain
+    # A bare size attributes one hour.
+    one_hour = router.route("fix the typo in the README", 2000,
+                            config, str(log),
+                            cache_storage_tokens=100_000)
+    assert one_hour["cache_storage_hours"] == 1
+    assert one_hour["cache_storage_cost_usd"] == 0.075
+
+
+def test_cache_storage_with_unknown_tokens(tmp_path, config):
+    # Rent bills whether or not the cache is read, counts
+    # toward the monthly budget, and the saving against the
+    # strong tier's rent is still real with no token count.
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 0, config,
+                          str(log), cache_storage_tokens=100_000)
+    assert record["estimated_cost_usd"] == 0.075
+    assert record["saved_vs_strong_usd"] == 0.825
+    config["monthly_budget_usd"] = 0.05
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("fix the typo in the README", 0, config,
+                     str(log), cache_storage_tokens=100_000)
+
+
+def test_cache_storage_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "100000", True, 1.5):
+        with pytest.raises(ValueError, match="cache_storage_tokens"):
+            router.route("fix the typo", 2000, config, str(log),
+                         cache_storage_tokens=bad)
+        with pytest.raises(ValueError, match="cache_storage_tokens"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), cache_storage_tokens=bad)
+    for bad_hours in (0, -1, "2", True):
+        with pytest.raises(ValueError, match="cache_storage_hours"):
+            router.route("fix the typo", 2000, config, str(log),
+                         cache_storage_tokens=100_000,
+                         cache_storage_hours=bad_hours)
+    # Hours without a size rent nothing and are refused.
+    with pytest.raises(ValueError, match="cache-storage-hours"):
+        router.route("fix the typo", 2000, config, str(log),
+                     cache_storage_hours=2)
+    with pytest.raises(ValueError, match="cache-storage-hours"):
+        router.route_batch(["fix the typo"], 2000, config,
+                           str(log), cache_storage_hours=2)
+    assert router.read_log(str(log)) == []
+    for bad_value in (-1, "0.75", True):
+        config["models"]["cheap"][
+            "price_per_1m_cache_storage_hour_usd"] = bad_value
+        with pytest.raises(ValueError, match="cache_storage"):
+            router.validate_config(config)
+    config["models"]["cheap"][
+        "price_per_1m_cache_storage_hour_usd"] = None
+    router.validate_config(config)
+
+
+def test_cli_cache_storage_batch_stats_and_models(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--cache-storage-tokens", "50000",
+               "--cache-storage-hours", "2", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "cache storage: 50000 tokens for 2 hours " \
+        "($0.0750 in cache rent)" in out.stdout
+    assert "estimated cost: $0.0765" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--cache-storage-tokens", "50000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "cache storage: 150000 token-hours ($0.1125 in " \
+        "cache rent)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["cache_storage_token_hours"] == 150_000
+    assert summary["cache_storage_cost_usd"] == 0.1125
+    assert router.summarise([])["cache_storage_token_hours"] == 0
+    out = _cli(tmp_path, "models")
+    assert "$0.75/1M cache storage/hour" in out.stdout
