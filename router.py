@@ -189,6 +189,13 @@ def default_config():
         # chunks then bill again as input tokens. Set to null
         # or 0 if your retrieval carries no per-call fee.
         "file_search_price_per_1k_usd": 2.5,
+        # Reranking the retrieved candidates bills per search
+        # too: Cohere lists $2.00 per 1,000 searches for its
+        # fast reranker and $2.50 for the pro one (one search
+        # is a query plus up to 100 documents), and Google's
+        # Vertex ranking is $1.00 per 1,000 queries. Set to
+        # null or 0 if reranking is free or self-hosted.
+        "rerank_price_per_1k_usd": 2.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -367,6 +374,15 @@ def validate_config(config):
     ):
         raise ValueError(
             "file_search_price_per_1k_usd must be a non-negative number"
+        )
+    rerank_price = config.get("rerank_price_per_1k_usd", 2.0)
+    if rerank_price is not None and (
+        isinstance(rerank_price, bool)
+        or not isinstance(rerank_price, (int, float))
+        or rerank_price < 0
+    ):
+        raise ValueError(
+            "rerank_price_per_1k_usd must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
     if code_price is not None and (
@@ -618,6 +634,21 @@ def file_search_cost(config, file_searches):
     return round(file_searches / 1000 * price, 6)
 
 
+def rerank_cost(config, rerank_searches):
+    """Flat per-search fee for reranking candidates, in USD.
+
+    Missing price means the usual $2.00 per 1,000 searches;
+    null means reranking carries no per-search fee. One
+    search is a query plus its candidate documents, so the
+    fee follows the number of queries reranked, not the
+    tokens the answer then uses.
+    """
+    price = config.get("rerank_price_per_1k_usd", 2.0)
+    if not rerank_searches or not price:
+        return 0.0
+    return round(rerank_searches / 1000 * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -814,7 +845,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   image_input_tokens=None, image_output_tokens=None,
                   cache_storage_tokens=None,
                   cache_storage_hours=None,
-                  search_context_size=None):
+                  search_context_size=None, rerank_searches=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -898,7 +929,11 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     model's own schedule for that context size, likewise flat,
     after the adjustments and owed with unknown tokens: the
     fee is per request, so neither lane nor answer length
-    changes it. A model declaring
+    changes it. rerank_searches adds the flat per-search
+    reranking fee (see rerank_cost): ordering the retrieved
+    candidates bills per query searched, on top of the file
+    search that found them, likewise flat, after the
+    adjustments and owed with unknown tokens. A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
     rate, cached reads and writes included, takes the input
@@ -911,8 +946,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     routing on every token category, cached reads and writes
     included, while the flat web-search fee is not a token rate
     and stays unchanged, as do both flat search fees and the
-    container fee, the vector-storage rent, the cache rent
-    and the per-request fee. Returns 0.0 when tokens is unknown and no searches,
+    container fee, the vector-storage rent, the cache rent,
+    the per-request fee and the rerank fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -927,7 +962,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                          config, model, cache_storage_tokens,
                          cache_storage_hours)
                      + request_fee_cost(
-                         config, model, search_context_size), 6)
+                         config, model, search_context_size)
+                     + rerank_cost(config, rerank_searches), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1010,7 +1046,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      config, model, cache_storage_tokens,
                      cache_storage_hours)
                  + request_fee_cost(
-                     config, model, search_context_size), 6)
+                     config, model, search_context_size)
+                 + rerank_cost(config, rerank_searches), 6)
 
 
 def month_spent(records, now=None):
@@ -1042,7 +1079,7 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           vector_store_gb=None, vector_store_days=None,
           image_input_tokens=None, image_output_tokens=None,
           cache_storage_tokens=None, cache_storage_hours=None,
-          search_context_size=None):
+          search_context_size=None, rerank_searches=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1199,6 +1236,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cheap tier saves on the fee as well as the tokens. The
     log records "search_context_size" and
     "request_fee_cost_usd".
+    rerank_searches: how many queries the task will rerank
+    retrieved candidates for, priced at
+    rerank_price_per_1k_usd ($2.00 per 1,000 by default) on
+    top of the token cost, with the same baseline and budget
+    treatment as the search fees. The log records
+    "rerank_searches" and "rerank_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1233,6 +1276,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         or file_searches < 0
     ):
         raise ValueError("file_searches must be a non-negative whole number")
+    if rerank_searches is not None and (
+        isinstance(rerank_searches, bool)
+        or not isinstance(rerank_searches, int)
+        or rerank_searches < 0
+    ):
+        raise ValueError(
+            "rerank_searches must be a non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -1462,7 +1513,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          image_output_tokens=image_output_tokens,
                          cache_storage_tokens=cache_storage_tokens,
                          cache_storage_hours=cache_storage_hours,
-                         search_context_size=search_context_size)
+                         search_context_size=search_context_size,
+                         rerank_searches=rerank_searches)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1492,7 +1544,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 cache_storage_hours=(
                                     cache_storage_hours),
                                 search_context_size=(
-                                    search_context_size))
+                                    search_context_size),
+                                rerank_searches=rerank_searches)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -1611,6 +1664,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["request_fee_cost_usd"] = request_fee_cost(
             config, model_key, search_context_size
         )
+    if rerank_searches is not None:
+        record["rerank_searches"] = rerank_searches
+        record["rerank_cost_usd"] = rerank_cost(
+            config, rerank_searches
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1653,7 +1711,7 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 vector_store_gb=None, vector_store_days=None,
                 image_input_tokens=None, image_output_tokens=None,
                 cache_storage_tokens=None, cache_storage_hours=None,
-                search_context_size=None):
+                search_context_size=None, rerank_searches=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1715,6 +1773,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
         or file_searches < 0
     ):
         raise ValueError("file_searches must be a non-negative whole number")
+    if rerank_searches is not None and (
+        isinstance(rerank_searches, bool)
+        or not isinstance(rerank_searches, int)
+        or rerank_searches < 0
+    ):
+        raise ValueError(
+            "rerank_searches must be a non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -1837,7 +1903,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            image_output_tokens=image_output_tokens,
                            cache_storage_tokens=cache_storage_tokens,
                            cache_storage_hours=cache_storage_hours,
-                           search_context_size=search_context_size)
+                           search_context_size=search_context_size,
+                           rerank_searches=rerank_searches)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -2003,6 +2070,12 @@ def summarise(records):
         "request_fee_cost_usd": round(sum(
             r.get("request_fee_cost_usd", 0.0) for r in records
         ), 4),
+        "rerank_searches": sum(
+            r.get("rerank_searches", 0) for r in records
+        ),
+        "rerank_cost_usd": round(sum(
+            r.get("rerank_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -2040,7 +2113,8 @@ def cmd_route(args):
                        image_output_tokens=args.image_output_tokens,
                        cache_storage_tokens=args.cache_storage_tokens,
                        cache_storage_hours=args.cache_storage_hours,
-                       search_context_size=args.search_context_size)
+                       search_context_size=args.search_context_size,
+                       rerank_searches=args.rerank_searches)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -2174,13 +2248,19 @@ def cmd_route(args):
             f"(${record['request_fee_cost_usd']:.4f} "
             "per-request fee)"
         )
+    if record.get("rerank_searches"):
+        print(
+            f"rerank searches: {record['rerank_searches']} "
+            f"(${record['rerank_cost_usd']:.4f} in rerank fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
             or record.get("code_execution_minutes")
             or record.get("vector_store_gb")
             or record.get("cache_storage_tokens")
-            or record.get("search_context_size")):
+            or record.get("search_context_size")
+            or record.get("rerank_searches")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -2235,7 +2315,8 @@ def cmd_route_batch(args):
                              cache_storage_hours=(
                                  args.cache_storage_hours),
                              search_context_size=(
-                                 args.search_context_size))
+                                 args.search_context_size),
+                             rerank_searches=args.rerank_searches)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -2384,6 +2465,11 @@ def cmd_stats(args):
             f"search context sizes: {sizes} "
             f"(${summary['request_fee_cost_usd']:.4f} in "
             "per-request fees)"
+        )
+    if summary.get("rerank_searches"):
+        print(
+            f"rerank searches: {summary['rerank_searches']} "
+            f"(${summary['rerank_cost_usd']:.4f} in rerank fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -2651,6 +2737,12 @@ def main(argv=None):
                               "model's request_fee_per_1k_usd "
                               "schedule ($5/$8/$12 per 1,000 "
                               "requests by default)")
+    p_route.add_argument("--rerank-searches", type=int, default=None,
+                         help="Queries this task will rerank "
+                              "retrieved candidates for, priced "
+                              "per search on top of tokens "
+                              "(rerank_price_per_1k_usd, $2.00 "
+                              "per 1,000 by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -2778,6 +2870,11 @@ def main(argv=None):
                               "the flat per-request fee "
                               "($5/$8/$12 per 1,000 requests "
                               "by default)")
+    p_batch.add_argument("--rerank-searches", type=int, default=None,
+                         help="Queries per task reranking "
+                              "retrieved candidates, priced per "
+                              "search on top of tokens ($2.00 "
+                              "per 1,000 by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
