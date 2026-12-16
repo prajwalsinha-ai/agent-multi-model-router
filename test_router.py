@@ -3007,3 +3007,113 @@ def test_cli_rerank_searches_batch_and_stats(tmp_path):
     assert summary["rerank_searches"] == 10
     assert summary["rerank_cost_usd"] == 0.02
     assert router.summarise([])["rerank_searches"] == 0
+
+
+def test_estimate_cost_embedding_fee(config):
+    # Cheap at 2000 tokens is $0.0015; embedding 500k tokens
+    # at the usual $0.02 per 1M adds $0.01.
+    assert router.estimate_cost(
+        "cheap", 2000, config, embedding_tokens=500000) == 0.0115
+    # A large embedding model at $0.13 per 1M can say so.
+    config["embedding_price_per_1m_usd"] = 0.13
+    assert router.estimate_cost(
+        "cheap", 2000, config, embedding_tokens=500000) == 0.0665
+    # Null or 0 means embedding carries no fee.
+    for free in (None, 0):
+        config["embedding_price_per_1m_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            embedding_tokens=500000) == 0.0015
+    # No price declared at all keeps the usual $0.02 rate.
+    del config["embedding_price_per_1m_usd"]
+    assert router.embedding_cost(config, 1000000) == 0.02
+
+
+def test_embedding_fee_batch_discounted_not_tiered(config):
+    # The batch lane halves embedding rates like chat tokens:
+    # half of $0.0015 chat plus half of the $0.01 embedding.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        embedding_tokens=500000) == 0.00575
+    # Service tier and data residency are chat-model lanes;
+    # the separate embedding model is unchanged by them.
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        embedding_tokens=500000) == 0.013
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        embedding_tokens=500000) == 0.01165
+    # Embedding, file search and rerank fees stack: embed the
+    # query, search the index, rerank the candidates.
+    assert router.estimate_cost(
+        "cheap", 2000, config, embedding_tokens=500000,
+        file_searches=4, rerank_searches=5) == 0.0315
+
+
+def test_route_embedding_tokens_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), embedding_tokens=500000)
+    assert record["embedding_tokens"] == 500000
+    assert record["embedding_cost_usd"] == 0.01
+    assert record["estimated_cost_usd"] == 0.0115
+    # Strong baseline embeds on the same model, so the saving
+    # is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "embedding_tokens" not in plain
+
+
+def test_embedding_fee_with_unknown_tokens(tmp_path, config):
+    # Embedding bills per token embedded even when chat
+    # tokens are unknown, and counts toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("index the handbook", 0, config,
+                          str(log), embedding_tokens=1000000)
+    assert record["estimated_cost_usd"] == 0.02
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.015
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("index the handbook", 0, config,
+                     str(log), embedding_tokens=1000000)
+
+
+def test_embedding_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "500", True):
+        with pytest.raises(ValueError, match="embedding_tokens"):
+            router.route("fix the typo", 2000, config, str(log),
+                         embedding_tokens=bad)
+        with pytest.raises(ValueError, match="embedding_tokens"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), embedding_tokens=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.02", True):
+        config["embedding_price_per_1m_usd"] = bad_price
+        with pytest.raises(ValueError, match="embedding_price"):
+            router.validate_config(config)
+
+
+def test_cli_embedding_tokens_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--embedding-tokens", "500000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "embedding tokens: 500000 ($0.0100 in embedding fees)" \
+        in out.stdout
+    assert "estimated cost: $0.0115" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--embedding-tokens", "500000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "embedding tokens: 1000000 ($0.0200 in embedding fees)" \
+        in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["embedding_tokens"] == 1000000
+    assert summary["embedding_cost_usd"] == 0.02
+    assert router.summarise([])["embedding_tokens"] == 0
