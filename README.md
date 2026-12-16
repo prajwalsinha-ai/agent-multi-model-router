@@ -377,6 +377,21 @@ estimated cost: $7.0015
 
 The rate is `vector_storage_price_per_gb_day_usd` in `router.json` (0.10 by default; set `null`/`0` if storage is free) and the allowance is `vector_storage_free_gb` (1 by default; set `0` or `null` if your provider gives none). Only the excess over the allowance rents. The allowance is account-wide, so pass the total across your stores, and attribute a period's rent once rather than to every task that searches, or the same index gets counted again and again. Like the other flat fees it is unchanged by the batch discount, service-tier multiplier and data-residency uplift, it is owed even when the token count is unknown, and it counts toward the monthly budget. The always-strong baseline pays the same rent, so the saving still measures routing alone, and file-search calls, container time and storage rent stack when a task carries all three. The log records `vector_store_gb`, `vector_store_days`, `vector_store_billed_gb` and `vector_storage_cost_usd`, `route-batch` takes the flags for every task in the file, and `stats` totals billed GB-days and their fees.
 
+### Cache storage fees
+
+Cached reads bill cheap, but an explicit prompt cache also rents by size and time: Gemini lists $1.00 per 1M cached tokens per hour on Flash models and $4.50 on Pro, billed whether or not the cache is read, while implicit caching carries no storage charge. A 500k-token handbook cache kept alive all day can cost more in rent than the reads save, so attribute a period of that rent to a task with `--cache-storage-tokens` and `--cache-storage-hours` (hours defaults to 1):
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --cache-storage-tokens 50000 --cache-storage-hours 2
+```
+
+```text
+cache storage: 50000 tokens for 2 hours ($0.0750 in cache rent)
+estimated cost: $0.0765
+```
+
+The rate is per model, `price_per_1m_cache_storage_hour_usd` in `router.json` (the shipped values are 3x each model's input price; a model without one is assumed to bill storage at that multiple, and `null`/`0` means implicit caching with no storage charge). Unlike the other flat fees the always-strong baseline pays the strong model's own storage rate, so keeping a cache on a cheap tier saves rent as well as tokens. The rent is unchanged by the batch discount, service-tier multiplier and data-residency uplift, it is owed even when the token count is unknown, and it counts toward the monthly budget. Attribute a period's rent once rather than to every task that reads the cache, or the same cache gets counted again and again. The log records `cache_storage_tokens`, `cache_storage_hours` and `cache_storage_cost_usd`, `route-batch` takes both flags, `models` lists each declared storage price, and `stats` totals cache token-hours and their rent.
+
 ### Data residency pricing
 
 Global routing is the cheap default. Pinning inference to one geography costs more: OpenAI regional processing endpoints add a 10% uplift, and Anthropic US-only inference (`inference_geo`) multiplies every token category, cache reads and writes included, by 1.1. Price a pinned task with `--data-residency`:
@@ -500,7 +515,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-175 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, code-execution (including the five-minute minimum) and vector-storage fee pricing (including the free allowance), the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+181 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) and cache-storage rent pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
