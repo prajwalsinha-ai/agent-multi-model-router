@@ -31,6 +31,8 @@ Usage:
     python3 router.py route --task "fix the typo in the README" \
         --input-tokens 80000 --cached-input-tokens 64000 \
         --cache-write-input-tokens 8000 --output-tokens 4000
+    python3 router.py route --task "what changed in the release" \
+        --tokens 2000 --search-context-size medium
     python3 router.py route-batch --file tasks.txt [--tokens 2000]
     python3 router.py route --task "fix the typo in README" --json
     python3 router.py stats [--config router.json] [--log router-log.jsonl] [--json]
@@ -98,6 +100,12 @@ def default_config():
                 "price_per_1m_image_input_usd": 0.40,
                 "price_per_1m_image_output_usd": 2.50,
                 "price_per_1m_cache_storage_hour_usd": 0.75,
+                "request_fee_per_1k_usd": {
+                    "low": 5, "medium": 8, "high": 12},
+                # Search-grounded models also bill a flat fee
+                # per request on top of tokens, scaled by how
+                # much web context the call pulls in (see
+                # request_fee_cost).
                 # Max output is a separate limit from the context
                 # window: a model can read far more than it can
                 # write back in one response, and hidden reasoning
@@ -116,6 +124,8 @@ def default_config():
                 "price_per_1m_image_input_usd": 1.60,
                 "price_per_1m_image_output_usd": 10.00,
                 "price_per_1m_cache_storage_hour_usd": 3.00,
+                "request_fee_per_1k_usd": {
+                    "low": 6, "medium": 10, "high": 14},
                 "max_output_tokens": 65536,
             },
             "strong": {
@@ -130,6 +140,8 @@ def default_config():
                 "price_per_1m_image_input_usd": 4.80,
                 "price_per_1m_image_output_usd": 30.00,
                 "price_per_1m_cache_storage_hour_usd": 9.00,
+                "request_fee_per_1k_usd": {
+                    "low": 6, "medium": 10, "high": 14},
                 "max_output_tokens": 128000,
                 # Long-context cliff: past this many input tokens
                 # the whole request re-rates (see
@@ -203,6 +215,10 @@ def default_config():
     }
 
 
+SEARCH_CONTEXT_SIZES = ("low", "medium", "high")
+DEFAULT_REQUEST_FEE_PER_1K_USD = {"low": 5, "medium": 8, "high": 12}
+
+
 def validate_config(config):
     models = config.get("models", {})
     if "cheap" not in models or "strong" not in models:
@@ -232,6 +248,29 @@ def validate_config(config):
                     f"model '{key}' {field} must be "
                     "a non-negative number"
                 )
+        fees = model.get("request_fee_per_1k_usd")
+        if fees is not None:
+            if not isinstance(fees, dict):
+                raise ValueError(
+                    f"model '{key}' request_fee_per_1k_usd must "
+                    "be an object by search context size, or null"
+                )
+            for size, fee in fees.items():
+                if size not in SEARCH_CONTEXT_SIZES:
+                    raise ValueError(
+                        f"model '{key}' request_fee_per_1k_usd "
+                        f"has unknown search context size {size!r} "
+                        f"(use {', '.join(SEARCH_CONTEXT_SIZES)})"
+                    )
+                if fee is not None and (
+                    isinstance(fee, bool)
+                    or not isinstance(fee, (int, float))
+                    or fee < 0
+                ):
+                    raise ValueError(
+                        f"model '{key}' request_fee_per_1k_usd"
+                        f"[{size!r}] must be a non-negative number"
+                    )
         threshold = model.get("long_context_threshold_tokens")
         if threshold is not None and (
             isinstance(threshold, bool)
@@ -665,6 +704,52 @@ def cache_storage_cost(config, model, cache_storage_tokens,
     return round(cache_storage_tokens / 1_000_000 * hours * price, 6)
 
 
+def normalise_search_context_size(search_context_size):
+    """Canonical search context size, or None.
+
+    Search-grounded APIs let the caller pick how much web
+    context a call pulls in (low, medium or high) and price
+    the flat per-request fee by that choice, so the size is
+    a per-call pricing choice, not a model property. None
+    means the call carries no per-request fee at all.
+    """
+    if search_context_size is None:
+        return None
+    size = str(search_context_size).lower()
+    if size not in SEARCH_CONTEXT_SIZES:
+        raise ValueError(
+            "search_context_size must be 'low', 'medium' or 'high'"
+        )
+    return size
+
+
+def request_fee_cost(config, model, search_context_size):
+    """Flat per-request fee for a search-grounded call, in USD.
+
+    Some providers bill every request twice: once for tokens
+    and once flat per call, scaled by search context size.
+    Perplexity's Sonar lists $5/$8/$12 per 1,000 requests at
+    low/medium/high context and Sonar Pro $6/$10/$14, charged
+    however short the answer is, so on a short lookup the fee
+    can outweigh the tokens several times over. The rate is
+    per model (request_fee_per_1k_usd by size); undeclared
+    sizes fall back to the Sonar schedule, and a null model
+    value means no per-request fee.
+    """
+    size = normalise_search_context_size(search_context_size)
+    if size is None:
+        return 0.0
+    fees = config["models"][model].get(
+        "request_fee_per_1k_usd", DEFAULT_REQUEST_FEE_PER_1K_USD
+    )
+    if not fees:
+        return 0.0
+    price = fees.get(size, DEFAULT_REQUEST_FEE_PER_1K_USD[size])
+    if not price:
+        return 0.0
+    return round(price / 1000, 6)
+
+
 def data_residency_multiplier(config):
     """Configured residency uplift; missing means the usual 1.1x,
     null means the provider charges no premium for pinning
@@ -728,7 +813,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   vector_store_gb=None, vector_store_days=None,
                   image_input_tokens=None, image_output_tokens=None,
                   cache_storage_tokens=None,
-                  cache_storage_hours=None):
+                  cache_storage_hours=None,
+                  search_context_size=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -806,7 +892,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     cached reads, at the chosen model's own storage rate, so
     keeping a large cache alive on a strong model costs far
     more than on a cheap one. It is likewise flat, after the
-    adjustments and owed with unknown tokens. A model declaring
+    adjustments and owed with unknown tokens.
+    search_context_size adds the flat per-request fee of a
+    search-grounded call (see request_fee_cost) at the chosen
+    model's own schedule for that context size, likewise flat,
+    after the adjustments and owed with unknown tokens: the
+    fee is per request, so neither lane nor answer length
+    changes it. A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
     rate, cached reads and writes included, takes the input
@@ -819,8 +911,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     routing on every token category, cached reads and writes
     included, while the flat web-search fee is not a token rate
     and stays unchanged, as do both flat search fees and the
-    container fee, the vector-storage rent and the cache
-    rent. Returns 0.0 when tokens is unknown and no searches,
+    container fee, the vector-storage rent, the cache rent
+    and the per-request fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -833,7 +925,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                          vector_store_days)
                      + cache_storage_cost(
                          config, model, cache_storage_tokens,
-                         cache_storage_hours), 6)
+                         cache_storage_hours)
+                     + request_fee_cost(
+                         config, model, search_context_size), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -914,7 +1008,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      vector_store_days)
                  + cache_storage_cost(
                      config, model, cache_storage_tokens,
-                     cache_storage_hours), 6)
+                     cache_storage_hours)
+                 + request_fee_cost(
+                     config, model, search_context_size), 6)
 
 
 def month_spent(records, now=None):
@@ -945,7 +1041,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           file_searches=None, code_execution_minutes=None,
           vector_store_gb=None, vector_store_days=None,
           image_input_tokens=None, image_output_tokens=None,
-          cache_storage_tokens=None, cache_storage_hours=None):
+          cache_storage_tokens=None, cache_storage_hours=None,
+          search_context_size=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1092,6 +1189,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     Attribute a period's rent once, not to every task that
     reads the cache. The log records "cache_storage_tokens",
     "cache_storage_hours" and "cache_storage_cost_usd".
+    search_context_size: low, medium or high web context for
+    a search-grounded call, priced as the flat per-request
+    fee at the chosen model's request_fee_per_1k_usd schedule
+    (Sonar-style $5/$8/$12 per 1,000 by default; see
+    request_fee_cost), with the same budget treatment as the
+    other flat fees. The always-strong baseline pays the
+    strong model's own fee for the same context size, so a
+    cheap tier saves on the fee as well as the tokens. The
+    log records "search_context_size" and
+    "request_fee_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1101,6 +1208,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     """
     service_tier = normalise_service_tier(service_tier)
     cache_write_ttl = normalise_cache_write_ttl(cache_write_ttl)
+    search_context_size = normalise_search_context_size(
+        search_context_size
+    )
     if cache_write_ttl is not None and cache_write_input_tokens is None:
         raise ValueError(
             "--cache-write-ttl needs --cache-write-input-tokens: "
@@ -1351,7 +1461,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          image_input_tokens=image_input_tokens,
                          image_output_tokens=image_output_tokens,
                          cache_storage_tokens=cache_storage_tokens,
-                         cache_storage_hours=cache_storage_hours)
+                         cache_storage_hours=cache_storage_hours,
+                         search_context_size=search_context_size)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1379,9 +1490,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 cache_storage_tokens=(
                                     cache_storage_tokens),
                                 cache_storage_hours=(
-                                    cache_storage_hours))
+                                    cache_storage_hours),
+                                search_context_size=(
+                                    search_context_size))
     saved = round(strong_cost - cost, 6) if (
-        tokens or cache_storage_tokens) else 0.0
+        tokens or cache_storage_tokens
+        or search_context_size) else 0.0
 
     budget = config.get("monthly_budget_usd")
     budget_warning = None
@@ -1492,6 +1606,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             config, model_key, cache_storage_tokens,
             cache_storage_hours
         )
+    if search_context_size is not None:
+        record["search_context_size"] = search_context_size
+        record["request_fee_cost_usd"] = request_fee_cost(
+            config, model_key, search_context_size
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1533,7 +1652,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 file_searches=None, code_execution_minutes=None,
                 vector_store_gb=None, vector_store_days=None,
                 image_input_tokens=None, image_output_tokens=None,
-                cache_storage_tokens=None, cache_storage_hours=None):
+                cache_storage_tokens=None, cache_storage_hours=None,
+                search_context_size=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1574,6 +1694,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "--cache-write-ttl needs --cache-write-input-tokens: "
             "a lifetime with no cache write prices nothing"
         )
+    search_context_size = normalise_search_context_size(
+        search_context_size
+    )
     service_tier = normalise_service_tier(service_tier)
     if batch_api and service_tier not in (None, "standard"):
         raise ValueError(
@@ -1713,7 +1836,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            image_input_tokens=image_input_tokens,
                            image_output_tokens=image_output_tokens,
                            cache_storage_tokens=cache_storage_tokens,
-                           cache_storage_hours=cache_storage_hours)
+                           cache_storage_hours=cache_storage_hours,
+                           search_context_size=search_context_size)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -1867,6 +1991,18 @@ def summarise(records):
         "cache_storage_cost_usd": round(sum(
             r.get("cache_storage_cost_usd", 0.0) for r in records
         ), 4),
+        "by_search_context_size": {
+            size: sum(
+                1 for r in records
+                if r.get("search_context_size") == size
+            )
+            for size in SEARCH_CONTEXT_SIZES
+            if any(r.get("search_context_size") == size
+                   for r in records)
+        },
+        "request_fee_cost_usd": round(sum(
+            r.get("request_fee_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -1903,7 +2039,8 @@ def cmd_route(args):
                        image_input_tokens=args.image_input_tokens,
                        image_output_tokens=args.image_output_tokens,
                        cache_storage_tokens=args.cache_storage_tokens,
-                       cache_storage_hours=args.cache_storage_hours)
+                       cache_storage_hours=args.cache_storage_hours,
+                       search_context_size=args.search_context_size)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -2030,12 +2167,20 @@ def cmd_route(args):
             f"(${record['cache_storage_cost_usd']:.4f} in "
             "cache rent)"
         )
+    if record.get("search_context_size"):
+        print(
+            "search context: "
+            f"{record['search_context_size']} "
+            f"(${record['request_fee_cost_usd']:.4f} "
+            "per-request fee)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
             or record.get("code_execution_minutes")
             or record.get("vector_store_gb")
-            or record.get("cache_storage_tokens")):
+            or record.get("cache_storage_tokens")
+            or record.get("search_context_size")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -2088,7 +2233,9 @@ def cmd_route_batch(args):
                              cache_storage_tokens=(
                                  args.cache_storage_tokens),
                              cache_storage_hours=(
-                                 args.cache_storage_hours))
+                                 args.cache_storage_hours),
+                             search_context_size=(
+                                 args.search_context_size))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -2227,6 +2374,17 @@ def cmd_stats(args):
             f"(${summary['cache_storage_cost_usd']:.4f} in "
             "cache rent)"
         )
+    if summary.get("by_search_context_size"):
+        sizes = ", ".join(
+            f"{size} {count}"
+            for size, count in
+            summary["by_search_context_size"].items()
+        )
+        print(
+            f"search context sizes: {sizes} "
+            f"(${summary['request_fee_cost_usd']:.4f} in "
+            "per-request fees)"
+        )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
             f"{tier} {count}"
@@ -2344,6 +2502,16 @@ def cmd_models(args):
             f", ${cache_storage_price}/1M cache storage/hour"
             if cache_storage_price is not None else ""
         )
+        fees = model.get("request_fee_per_1k_usd")
+        fee_note = (
+            ", request fee $"
+            + "/$".join(
+                f"{fees.get(size, DEFAULT_REQUEST_FEE_PER_1K_USD[size]):g}"
+                for size in SEARCH_CONTEXT_SIZES
+            )
+            + " per 1k requests (low/medium/high context)"
+            if fees else ""
+        )
         threshold = model.get("long_context_threshold_tokens")
         rates = long_context_rates(model, (threshold or 0) + 1)
         long_note = (
@@ -2357,6 +2525,7 @@ def cmd_models(args):
             f"{cached_note}{write_note}, "
             f"${model['price_per_1m_output_usd']}/1M output"
             f"{audio_note}{image_note}{cache_storage_note}"
+            f"{fee_note}"
             f"{window_note}{output_note}{long_note})"
         )
     print(f"default: {config.get('default_model', 'cheap')}")
@@ -2473,6 +2642,15 @@ def main(argv=None):
                          help="Hours of cache-storage rent to "
                               "attribute to this task (default "
                               "1; needs --cache-storage-tokens)")
+    p_route.add_argument("--search-context-size",
+                         choices=["low", "medium", "high"],
+                         default=None,
+                         help="Web context size for a "
+                              "search-grounded call, priced as "
+                              "the flat per-request fee at the "
+                              "model's request_fee_per_1k_usd "
+                              "schedule ($5/$8/$12 per 1,000 "
+                              "requests by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -2592,6 +2770,14 @@ def main(argv=None):
                          help="Hours of cache-storage rent per "
                               "task (default 1; needs "
                               "--cache-storage-tokens)")
+    p_batch.add_argument("--search-context-size",
+                         choices=["low", "medium", "high"],
+                         default=None,
+                         help="Web context size per task for "
+                              "search-grounded calls, priced as "
+                              "the flat per-request fee "
+                              "($5/$8/$12 per 1,000 requests "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
