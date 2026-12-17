@@ -407,6 +407,21 @@ estimated cost: $0.1515
 
 The rate is `tts_price_per_1m_characters_usd` in `router.json` (15 by default; set 30 for an HD lane, 40 to 80 for a premium voice, or `null`/`0` if speech is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline speaks on the same model, so the saving still measures routing alone, and speech and transcription fees stack when a voice task listens to the caller and then speaks its reply. The log records `tts_characters` and `tts_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals speech characters and their fees.
 
+### Video generation fees
+
+Generating video bills by the output second on its own model, not by chat tokens: Veo 3.1 Fast lists $0.10 per second at 720p with audio ($0.05 for Lite, $0.40 for Standard) and Runway lists $0.05 per second for Gen-4 Turbo and $0.12 for Gen-4.5, so a 30-second clip costs $3.00 before the routed model writes a word of the script. Count the seconds a task will generate with `--video-seconds`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --video-seconds 8
+```
+
+```text
+video seconds: 8 ($0.8000 in video fees)
+estimated cost: $0.8015
+```
+
+The rate is `video_price_per_second_usd` in `router.json` (0.10 by default; set 0.05 for a budget lane, 0.40 for a flagship lane, or `null`/`0` if video is free or self-hosted). Fractional seconds bill pro rata. Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline generates on the same model, so the saving still measures routing alone, and video and speech fees stack when a task generates a clip and then narrates it. The log records `video_seconds` and `video_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals video seconds and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -590,7 +605,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-211 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+217 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
