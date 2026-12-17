@@ -3226,3 +3226,110 @@ def test_cli_transcription_minutes_batch_and_stats(tmp_path):
     assert summary["transcription_minutes"] == 20
     assert summary["transcription_cost_usd"] == 0.09
     assert router.summarise([])["transcription_minutes"] == 0
+
+
+def test_estimate_cost_tts_fee(config):
+    # Cheap at 2000 tokens is $0.0015; speaking 200,000
+    # characters at $15 per 1M adds $3.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config, tts_characters=200000) == 3.0015
+    # An HD lane at $30 per 1M can say so.
+    config["tts_price_per_1m_characters_usd"] = 30
+    assert router.estimate_cost(
+        "cheap", 2000, config, tts_characters=200000) == 6.0015
+    # Null or 0 means speech carries no fee.
+    for free in (None, 0):
+        config["tts_price_per_1m_characters_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config, tts_characters=200000) == 0.0015
+    # No price declared keeps the usual $15 rate.
+    del config["tts_price_per_1m_characters_usd"]
+    assert router.tts_cost(config, 10000) == 0.15
+
+
+def test_tts_fee_flat_across_lanes(config):
+    # Batch, service tier and data residency move the chat
+    # tokens only; the separate speech model is flat.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        tts_characters=200000) == 3.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        tts_characters=200000) == 3.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        tts_characters=200000) == 3.00165
+    # Speech and transcription stack: a voice task listens
+    # to the caller, then speaks its reply.
+    assert router.estimate_cost(
+        "cheap", 2000, config, tts_characters=200000,
+        transcription_minutes=60) == 3.2715
+
+
+def test_route_tts_characters_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), tts_characters=200000)
+    assert record["tts_characters"] == 200000
+    assert record["tts_cost_usd"] == 3.0
+    assert record["estimated_cost_usd"] == 3.0015
+    # Strong baseline speaks on the same model, so the
+    # saving is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "tts_characters" not in plain
+
+
+def test_tts_fee_with_unknown_tokens(tmp_path, config):
+    # Speech bills per character even when chat tokens are
+    # unknown, and counts toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("read the report aloud", 0, config,
+                          str(log), tts_characters=200000)
+    assert record["estimated_cost_usd"] == 3.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 2
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("read the report aloud", 0, config,
+                     str(log), tts_characters=200000)
+
+
+def test_tts_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "200000", True, 1.5):
+        with pytest.raises(ValueError, match="tts_characters"):
+            router.route("fix the typo", 2000, config, str(log),
+                         tts_characters=bad)
+        with pytest.raises(ValueError, match="tts_characters"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), tts_characters=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "15", True):
+        config["tts_price_per_1m_characters_usd"] = bad_price
+        with pytest.raises(ValueError, match="tts_price"):
+            router.validate_config(config)
+
+
+def test_cli_tts_characters_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--tts-characters", "10000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "tts characters: 10000 ($0.1500 in speech fees)" \
+        in out.stdout
+    assert "estimated cost: $0.1515" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--tts-characters", "10000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "tts characters: 20000 ($0.3000 in speech fees)" \
+        in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["tts_characters"] == 20000
+    assert summary["tts_cost_usd"] == 0.3
+    assert router.summarise([])["tts_characters"] == 0
