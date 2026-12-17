@@ -377,6 +377,21 @@ estimated cost: $0.0115
 
 The rate is `embedding_price_per_1m_usd` in `router.json` (0.02 by default; set 0.13 for a large embedding model, 0.08 or 0.12 for Cohere Embed 5, or `null`/`0` if embedding is free or self-hosted). Unlike the flat search fees, the batch discount does apply here, because the batch lane halves embedding rates just like chat tokens, which is exactly the lane bulk indexing should run on; the service-tier multiplier and data-residency uplift are chat-model lanes and leave it unchanged. It is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline embeds on the same embedding model, so the saving still measures routing alone, and embedding, file-search and rerank fees stack when a task runs all three. Attribute a corpus indexing run once rather than to every query against that index, or the same corpus gets counted again and again. The log records `embedding_tokens` and `embedding_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals embedding tokens and their fees.
 
+### Transcription fees
+
+Turning recorded audio into text bills by the minute on its own model, not by chat tokens: OpenAI lists $0.0045 per minute for its current file transcription model, $0.006 for whisper-1 and $0.017 for live transcription, so an hour of call recording costs $0.27 before the routed model reads a word of the transcript. Count the minutes a task will transcribe with `--transcription-minutes`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --transcription-minutes 10
+```
+
+```text
+transcription minutes: 10 ($0.0450 in transcription fees)
+estimated cost: $0.0465
+```
+
+The rate is `transcription_price_per_minute_usd` in `router.json` (0.0045 by default; set 0.006 for whisper-1, 0.017 for a live lane, or `null`/`0` if transcription is free or self-hosted). Fractional minutes bill pro rata. Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline transcribes on the same model, so the saving still measures routing alone, and transcription and embedding fees stack when a task transcribes a call and then embeds the transcript. The log records `transcription_minutes` and `transcription_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals transcription minutes and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -560,7 +575,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-199 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+205 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
