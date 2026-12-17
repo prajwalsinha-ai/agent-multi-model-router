@@ -3117,3 +3117,112 @@ def test_cli_embedding_tokens_batch_and_stats(tmp_path):
     assert summary["embedding_tokens"] == 1000000
     assert summary["embedding_cost_usd"] == 0.02
     assert router.summarise([])["embedding_tokens"] == 0
+
+
+def test_estimate_cost_transcription_fee(config):
+    # Cheap at 2000 tokens is $0.0015; transcribing an hour
+    # of recorded audio at $0.0045 a minute adds $0.27.
+    assert router.estimate_cost(
+        "cheap", 2000, config, transcription_minutes=60) == 0.2715
+    # A live lane at $0.017 a minute can say so.
+    config["transcription_price_per_minute_usd"] = 0.017
+    assert router.estimate_cost(
+        "cheap", 2000, config, transcription_minutes=60) == 1.0215
+    # Null or 0 means transcription carries no fee.
+    for free in (None, 0):
+        config["transcription_price_per_minute_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            transcription_minutes=60) == 0.0015
+    # No price declared keeps the usual $0.0045 rate, and
+    # fractional minutes bill pro rata.
+    del config["transcription_price_per_minute_usd"]
+    assert router.transcription_cost(config, 2.5) == 0.01125
+
+
+def test_transcription_fee_flat_across_lanes(config):
+    # Batch, service tier and data residency move the chat
+    # tokens only; the separate transcription model is flat.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        transcription_minutes=60) == 0.27075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        transcription_minutes=60) == 0.273
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        transcription_minutes=60) == 0.27165
+    # Transcription and embedding stack: transcribe the
+    # call, then embed the transcript for search.
+    assert router.estimate_cost(
+        "cheap", 2000, config, transcription_minutes=60,
+        embedding_tokens=500000) == 0.2815
+
+
+def test_route_transcription_minutes_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), transcription_minutes=60)
+    assert record["transcription_minutes"] == 60
+    assert record["transcription_cost_usd"] == 0.27
+    assert record["estimated_cost_usd"] == 0.2715
+    # Strong baseline transcribes on the same model, so the
+    # saving is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "transcription_minutes" not in plain
+
+
+def test_transcription_fee_with_unknown_tokens(tmp_path, config):
+    # Transcription bills per minute of audio even when chat
+    # tokens are unknown, and counts toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("transcribe the call", 0, config,
+                          str(log), transcription_minutes=60)
+    assert record["estimated_cost_usd"] == 0.27
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.2
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("transcribe the call", 0, config,
+                     str(log), transcription_minutes=60)
+
+
+def test_transcription_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "60", True):
+        with pytest.raises(ValueError, match="transcription_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         transcription_minutes=bad)
+        with pytest.raises(ValueError, match="transcription_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), transcription_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.0045", True):
+        config["transcription_price_per_minute_usd"] = bad_price
+        with pytest.raises(ValueError, match="transcription_price"):
+            router.validate_config(config)
+
+
+def test_cli_transcription_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--transcription-minutes", "10", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "transcription minutes: 10 ($0.0450 in " \
+        "transcription fees)" in out.stdout
+    assert "estimated cost: $0.0465" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--transcription-minutes", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "transcription minutes: 20 ($0.0900 in " \
+        "transcription fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["transcription_minutes"] == 20
+    assert summary["transcription_cost_usd"] == 0.09
+    assert router.summarise([])["transcription_minutes"] == 0
