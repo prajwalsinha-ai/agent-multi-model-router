@@ -226,6 +226,14 @@ def default_config():
         # video is free or self-hosted, or 0.40 for a
         # flagship lane.
         "video_price_per_second_usd": 0.10,
+        # Generating a picture bills per image on its own
+        # model, apart from the routed chat model and apart
+        # from image tokens in a chat call: Imagen 4 and
+        # FLUX list $0.04 per image ($0.02 Fast, $0.06
+        # Ultra), Grok Imagine $0.02. Set to null or 0 if
+        # image generation is free or self-hosted, or 0.06
+        # for an ultra lane.
+        "image_generation_price_per_image_usd": 0.04,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -452,6 +460,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "video_price_per_second_usd must be a "
+            "non-negative number"
+        )
+    image_generation_price = config.get(
+        "image_generation_price_per_image_usd", 0.04)
+    if image_generation_price is not None and (
+        isinstance(image_generation_price, bool)
+        or not isinstance(image_generation_price, (int, float))
+        or image_generation_price < 0
+    ):
+        raise ValueError(
+            "image_generation_price_per_image_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -792,6 +811,27 @@ def video_cost(config, video_seconds):
     return round(video_seconds * price, 6)
 
 
+def image_generation_cost(config, generated_images):
+    """Per-image fee for generating pictures, in USD.
+
+    Missing price means the usual $0.04 per image (Imagen
+    4 and FLUX at standard quality; Fast lists $0.02 and
+    Ultra $0.06, Grok Imagine $0.02); null means image
+    generation carries no fee. It runs on its own model,
+    so the fee follows the pictures generated, not the
+    routed model's tokens, and neither the batch lane,
+    service tier nor data residency changes it. This is
+    the flat per-picture meter, apart from the image
+    tokens a chat call bills for pictures it reads or
+    writes inline.
+    """
+    price = config.get(
+        "image_generation_price_per_image_usd", 0.04)
+    if not generated_images or not price:
+        return 0.0
+    return round(generated_images * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -991,7 +1031,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   search_context_size=None, rerank_searches=None,
                   embedding_tokens=None,
                   transcription_minutes=None,
-                  tts_characters=None, video_seconds=None):
+                  tts_characters=None, video_seconds=None,
+                  generated_images=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1103,6 +1144,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unknown chat tokens, unchanged by batch lane,
     service tier and data residency, and stacks with
     the speech fee when a task narrates its clip.
+    generated_images adds the per-image generation fee
+    (see image_generation_cost): generating a picture
+    bills flat per image on a separate model, apart
+    from image tokens in the chat call, owed with
+    unknown chat tokens, unchanged by batch lane,
+    service tier and data residency, and stacks with
+    the video fee when a task makes stills and a clip.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1118,7 +1166,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     and stays unchanged, as do both flat search fees and the
     container fee, the vector-storage rent, the cache rent,
     the per-request fee, the rerank fee, the embedding
-    fee, the transcription fee, the speech fee and the video fee. Returns 0.0 when tokens is unknown and no searches,
+    fee, the transcription fee, the speech fee, the video fee
+    and the image generation fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1140,7 +1189,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      + transcription_cost(
                          config, transcription_minutes)
                      + tts_cost(config, tts_characters)
-                     + video_cost(config, video_seconds), 6)
+                     + video_cost(config, video_seconds)
+                     + image_generation_cost(
+                         config, generated_images), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1230,7 +1281,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + transcription_cost(
                      config, transcription_minutes)
                  + tts_cost(config, tts_characters)
-                 + video_cost(config, video_seconds), 6)
+                 + video_cost(config, video_seconds)
+                 + image_generation_cost(
+                     config, generated_images), 6)
 
 
 def month_spent(records, now=None):
@@ -1264,7 +1317,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           cache_storage_tokens=None, cache_storage_hours=None,
           search_context_size=None, rerank_searches=None,
           embedding_tokens=None,
-          transcription_minutes=None, tts_characters=None, video_seconds=None):
+          transcription_minutes=None, tts_characters=None,
+          video_seconds=None, generated_images=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1453,6 +1507,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cost, with the same baseline and budget treatment
     as the search fees. The log records
     "video_seconds" and "video_cost_usd".
+    generated_images: pictures this task will generate,
+    priced at image_generation_price_per_image_usd
+    ($0.04 per image by default) on top of the token
+    cost, with the same baseline and budget treatment
+    as the search fees. The log records
+    "generated_images" and "image_generation_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1526,6 +1586,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "video_seconds must be a non-negative number"
+        )
+    if generated_images is not None and (
+        isinstance(generated_images, bool)
+        or not isinstance(generated_images, int)
+        or generated_images < 0
+    ):
+        raise ValueError(
+            "generated_images must be a non-negative whole number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -1761,7 +1829,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          embedding_tokens=embedding_tokens,
                          transcription_minutes=transcription_minutes,
                          tts_characters=tts_characters,
-                         video_seconds=video_seconds)
+                         video_seconds=video_seconds,
+                         generated_images=generated_images)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1796,7 +1865,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 embedding_tokens=embedding_tokens,
                          transcription_minutes=transcription_minutes,
                          tts_characters=tts_characters,
-                         video_seconds=video_seconds)
+                         video_seconds=video_seconds,
+                         generated_images=generated_images)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -1936,6 +2006,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     if video_seconds is not None:
         record["video_seconds"] = video_seconds
         record["video_cost_usd"] = video_cost(config, video_seconds)
+    if generated_images is not None:
+        record["generated_images"] = generated_images
+        record["image_generation_cost_usd"] = image_generation_cost(
+            config, generated_images)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1980,7 +2054,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 cache_storage_tokens=None, cache_storage_hours=None,
                 search_context_size=None, rerank_searches=None,
                 embedding_tokens=None,
-                transcription_minutes=None, tts_characters=None, video_seconds=None):
+                transcription_minutes=None, tts_characters=None,
+                video_seconds=None, generated_images=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2081,6 +2156,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
     ):
         raise ValueError(
             "video_seconds must be a non-negative number"
+        )
+    if generated_images is not None and (
+        isinstance(generated_images, bool)
+        or not isinstance(generated_images, int)
+        or generated_images < 0
+    ):
+        raise ValueError(
+            "generated_images must be a non-negative whole number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -2209,7 +2292,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            embedding_tokens=embedding_tokens,
                          transcription_minutes=transcription_minutes,
                          tts_characters=tts_characters,
-                         video_seconds=video_seconds)
+                         video_seconds=video_seconds,
+                         generated_images=generated_images)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -2405,6 +2489,12 @@ def summarise(records):
         "video_cost_usd": round(sum(
             r.get("video_cost_usd", 0.0) for r in records
         ), 4),
+        "generated_images": sum(
+            r.get("generated_images", 0) for r in records
+        ),
+        "image_generation_cost_usd": round(sum(
+            r.get("image_generation_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -2447,7 +2537,8 @@ def cmd_route(args):
                        embedding_tokens=args.embedding_tokens,
                        transcription_minutes=args.transcription_minutes,
                        tts_characters=args.tts_characters,
-                       video_seconds=args.video_seconds)
+                       video_seconds=args.video_seconds,
+                       generated_images=args.generated_images)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -2608,6 +2699,12 @@ def cmd_route(args):
             f"video seconds: {record['video_seconds']:g} "
             f"(${record['video_cost_usd']:.4f} in video fees)"
         )
+    if record.get("generated_images"):
+        print(
+            f"generated images: {record['generated_images']} "
+            f"(${record['image_generation_cost_usd']:.4f} in "
+            "image generation fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -2619,7 +2716,8 @@ def cmd_route(args):
             or record.get("embedding_tokens")
             or record.get("transcription_minutes")
             or record.get("tts_characters")
-            or record.get("video_seconds")):
+            or record.get("video_seconds")
+            or record.get("generated_images")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -2679,7 +2777,8 @@ def cmd_route_batch(args):
                              embedding_tokens=args.embedding_tokens,
                        transcription_minutes=args.transcription_minutes,
                        tts_characters=args.tts_characters,
-                       video_seconds=args.video_seconds)
+                       video_seconds=args.video_seconds,
+                       generated_images=args.generated_images)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -2855,6 +2954,12 @@ def cmd_stats(args):
         print(
             f"video seconds: {summary['video_seconds']:g} "
             f"(${summary['video_cost_usd']:.4f} in video fees)"
+        )
+    if summary.get("generated_images"):
+        print(
+            f"generated images: {summary['generated_images']} "
+            f"(${summary['image_generation_cost_usd']:.4f} in "
+            "image generation fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -3154,6 +3259,14 @@ def main(argv=None):
                               "second on top of chat tokens "
                               "(video_price_per_second_usd, "
                               "$0.10 per second by default)")
+    p_route.add_argument("--generated-images", type=int,
+                         default=None,
+                         help="Pictures this task will "
+                              "generate, priced per image "
+                              "on top of chat tokens "
+                              "(image_generation_price_per_"
+                              "image_usd, $0.04 per image "
+                              "by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -3308,6 +3421,12 @@ def main(argv=None):
                               "generate, priced per second "
                               "on top of chat tokens "
                               "($0.10 per second by default)")
+    p_batch.add_argument("--generated-images", type=int,
+                         default=None,
+                         help="Pictures per task to "
+                              "generate, priced per image "
+                              "on top of chat tokens "
+                              "($0.04 per image by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
