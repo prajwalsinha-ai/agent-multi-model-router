@@ -204,6 +204,13 @@ def default_config():
         # batch lane halves the OpenAI rates, like chat. Set
         # to null or 0 if embeddings are free or self-hosted.
         "embedding_price_per_1m_usd": 0.02,
+        # Transcribing recorded audio bills by the minute on
+        # its own model, apart from the routed chat model:
+        # OpenAI lists $0.0045 per minute for its current
+        # file transcription model ($0.006 for whisper-1,
+        # $0.017 live). Set to null or 0 if transcription is
+        # free or self-hosted, or 0.017 for a live lane.
+        "transcription_price_per_minute_usd": 0.0045,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -400,6 +407,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "embedding_price_per_1m_usd must be a non-negative number"
+        )
+    transcription_price = config.get(
+        "transcription_price_per_minute_usd", 0.0045)
+    if transcription_price is not None and (
+        isinstance(transcription_price, bool)
+        or not isinstance(transcription_price, (int, float))
+        or transcription_price < 0
+    ):
+        raise ValueError(
+            "transcription_price_per_minute_usd must be a "
+            "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
     if code_price is not None and (
@@ -687,6 +705,23 @@ def embedding_cost(config, embedding_tokens, batch_api=False):
     return round(cost, 6)
 
 
+def transcription_cost(config, transcription_minutes):
+    """Per-minute fee for transcribing audio, in USD.
+
+    Missing price means the usual $0.0045 per minute (the
+    current file-transcription rate; whisper-1 lists
+    $0.006 and live transcription $0.017); null means
+    transcription carries no fee. It runs on its own
+    model, so the fee follows the minutes of audio, not
+    the routed model's tokens, and neither the batch
+    lane, service tier nor data residency changes it.
+    """
+    price = config.get("transcription_price_per_minute_usd", 0.0045)
+    if not transcription_minutes or not price:
+        return 0.0
+    return round(transcription_minutes * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -884,7 +919,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   cache_storage_tokens=None,
                   cache_storage_hours=None,
                   search_context_size=None, rerank_searches=None,
-                  embedding_tokens=None):
+                  embedding_tokens=None,
+                  transcription_minutes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -979,6 +1015,11 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     owed with unknown chat tokens, and the batch lane
     discounts it like chat tokens while service tier and
     data residency (chat-model lanes) leave it unchanged.
+    transcription_minutes adds the per-minute transcription
+    fee (see transcription_cost): turning recorded audio
+    into text bills by duration on a separate model, owed
+    with unknown chat tokens, unchanged by batch lane,
+    service tier and data residency.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -993,8 +1034,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     included, while the flat web-search fee is not a token rate
     and stays unchanged, as do both flat search fees and the
     container fee, the vector-storage rent, the cache rent,
-    the per-request fee, the rerank fee and the embedding
-    fee. Returns 0.0 when tokens is unknown and no searches,
+    the per-request fee, the rerank fee, the embedding
+    fee and the transcription fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1012,7 +1053,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                          config, model, search_context_size)
                      + rerank_cost(config, rerank_searches)
                      + embedding_cost(
-                         config, embedding_tokens, batch_api), 6)
+                         config, embedding_tokens, batch_api)
+                     + transcription_cost(
+                         config, transcription_minutes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1098,7 +1141,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      config, model, search_context_size)
                  + rerank_cost(config, rerank_searches)
                  + embedding_cost(
-                     config, embedding_tokens, batch_api), 6)
+                     config, embedding_tokens, batch_api)
+                 + transcription_cost(
+                     config, transcription_minutes), 6)
 
 
 def month_spent(records, now=None):
@@ -1131,7 +1176,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           image_input_tokens=None, image_output_tokens=None,
           cache_storage_tokens=None, cache_storage_hours=None,
           search_context_size=None, rerank_searches=None,
-          embedding_tokens=None):
+          embedding_tokens=None,
+          transcription_minutes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1301,6 +1347,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     batch lane, with the same baseline and budget
     treatment as the search fees. The log records
     "embedding_tokens" and "embedding_cost_usd".
+    transcription_minutes: minutes of recorded audio this
+    task will transcribe, priced at
+    transcription_price_per_minute_usd ($0.0045 per minute
+    by default) on top of the token cost, with the same
+    baseline and budget treatment as the search fees. The
+    log records "transcription_minutes" and
+    "transcription_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1350,6 +1403,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "embedding_tokens must be a non-negative whole number"
+        )
+    if transcription_minutes is not None and (
+        isinstance(transcription_minutes, bool)
+        or not isinstance(transcription_minutes, (int, float))
+        or transcription_minutes < 0
+    ):
+        raise ValueError(
+            "transcription_minutes must be a non-negative number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -1582,7 +1643,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          cache_storage_hours=cache_storage_hours,
                          search_context_size=search_context_size,
                          rerank_searches=rerank_searches,
-                         embedding_tokens=embedding_tokens)
+                         embedding_tokens=embedding_tokens,
+                         transcription_minutes=transcription_minutes)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1614,7 +1676,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                                 search_context_size=(
                                     search_context_size),
                                 rerank_searches=rerank_searches,
-                                embedding_tokens=embedding_tokens)
+                                embedding_tokens=embedding_tokens,
+                         transcription_minutes=transcription_minutes)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -1743,6 +1806,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["embedding_cost_usd"] = embedding_cost(
             config, embedding_tokens, batch_api
         )
+    if transcription_minutes is not None:
+        record["transcription_minutes"] = transcription_minutes
+        record["transcription_cost_usd"] = transcription_cost(
+            config, transcription_minutes
+        )
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -1786,7 +1854,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 image_input_tokens=None, image_output_tokens=None,
                 cache_storage_tokens=None, cache_storage_hours=None,
                 search_context_size=None, rerank_searches=None,
-                embedding_tokens=None):
+                embedding_tokens=None,
+                transcription_minutes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -1863,6 +1932,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
     ):
         raise ValueError(
             "embedding_tokens must be a non-negative whole number"
+        )
+    if transcription_minutes is not None and (
+        isinstance(transcription_minutes, bool)
+        or not isinstance(transcription_minutes, (int, float))
+        or transcription_minutes < 0
+    ):
+        raise ValueError(
+            "transcription_minutes must be a non-negative number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -1988,7 +2065,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                            cache_storage_hours=cache_storage_hours,
                            search_context_size=search_context_size,
                            rerank_searches=rerank_searches,
-                           embedding_tokens=embedding_tokens)
+                           embedding_tokens=embedding_tokens,
+                         transcription_minutes=transcription_minutes)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -2166,6 +2244,12 @@ def summarise(records):
         "embedding_cost_usd": round(sum(
             r.get("embedding_cost_usd", 0.0) for r in records
         ), 4),
+        "transcription_minutes": round(sum(
+            r.get("transcription_minutes", 0) for r in records
+        ), 4),
+        "transcription_cost_usd": round(sum(
+            r.get("transcription_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -2205,7 +2289,8 @@ def cmd_route(args):
                        cache_storage_hours=args.cache_storage_hours,
                        search_context_size=args.search_context_size,
                        rerank_searches=args.rerank_searches,
-                       embedding_tokens=args.embedding_tokens)
+                       embedding_tokens=args.embedding_tokens,
+                       transcription_minutes=args.transcription_minutes)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -2349,6 +2434,13 @@ def cmd_route(args):
             f"embedding tokens: {record['embedding_tokens']} "
             f"(${record['embedding_cost_usd']:.4f} in embedding fees)"
         )
+    if record.get("transcription_minutes"):
+        print(
+            f"transcription minutes: "
+            f"{record['transcription_minutes']:g} "
+            f"(${record['transcription_cost_usd']:.4f} in "
+            "transcription fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -2357,7 +2449,8 @@ def cmd_route(args):
             or record.get("cache_storage_tokens")
             or record.get("search_context_size")
             or record.get("rerank_searches")
-            or record.get("embedding_tokens")):
+            or record.get("embedding_tokens")
+            or record.get("transcription_minutes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -2414,7 +2507,8 @@ def cmd_route_batch(args):
                              search_context_size=(
                                  args.search_context_size),
                              rerank_searches=args.rerank_searches,
-                             embedding_tokens=args.embedding_tokens)
+                             embedding_tokens=args.embedding_tokens,
+                       transcription_minutes=args.transcription_minutes)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -2573,6 +2667,13 @@ def cmd_stats(args):
         print(
             f"embedding tokens: {summary['embedding_tokens']} "
             f"(${summary['embedding_cost_usd']:.4f} in embedding fees)"
+        )
+    if summary.get("transcription_minutes"):
+        print(
+            f"transcription minutes: "
+            f"{summary['transcription_minutes']:g} "
+            f"(${summary['transcription_cost_usd']:.4f} in "
+            "transcription fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -2852,6 +2953,13 @@ def main(argv=None):
                               "token on top of chat tokens "
                               "(embedding_price_per_1m_usd, "
                               "$0.02 per 1M by default)")
+    p_route.add_argument("--transcription-minutes", type=float,
+                         default=None,
+                         help="Minutes of recorded audio this "
+                              "task will transcribe, priced per "
+                              "minute on top of chat tokens "
+                              "(transcription_price_per_minute_usd, "
+                              "$0.0045 per minute by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -2989,6 +3097,12 @@ def main(argv=None):
                               "(query or corpus), priced per "
                               "token on top of chat tokens "
                               "($0.02 per 1M by default)")
+    p_batch.add_argument("--transcription-minutes", type=float,
+                         default=None,
+                         help="Minutes of recorded audio per task "
+                              "to transcribe, priced per minute "
+                              "on top of chat tokens "
+                              "($0.0045 per minute by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
