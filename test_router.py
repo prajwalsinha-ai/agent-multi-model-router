@@ -3333,3 +3333,112 @@ def test_cli_tts_characters_batch_and_stats(tmp_path):
     assert summary["tts_characters"] == 20000
     assert summary["tts_cost_usd"] == 0.3
     assert router.summarise([])["tts_characters"] == 0
+
+
+def test_estimate_cost_video_fee(config):
+    # Cheap at 2000 tokens is $0.0015; generating 30
+    # seconds at $0.10 per second adds $3.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config, video_seconds=30) == 3.0015
+    # A flagship lane at $0.40 per second can say so.
+    config["video_price_per_second_usd"] = 0.40
+    assert router.estimate_cost(
+        "cheap", 2000, config, video_seconds=30) == 12.0015
+    # Null or 0 means video carries no fee.
+    for free in (None, 0):
+        config["video_price_per_second_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config, video_seconds=30) == 0.0015
+    # No price declared keeps the usual $0.10 rate, and
+    # fractional seconds bill pro rata.
+    del config["video_price_per_second_usd"]
+    assert router.video_cost(config, 8) == 0.8
+    assert router.video_cost(config, 2.5) == 0.25
+
+
+def test_video_fee_flat_across_lanes(config):
+    # Batch, service tier and data residency move the chat
+    # tokens only; the separate video model is flat.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        video_seconds=30) == 3.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        video_seconds=30) == 3.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        video_seconds=30) == 3.00165
+    # Video and speech stack: a task generates a clip,
+    # then narrates it.
+    assert router.estimate_cost(
+        "cheap", 2000, config, video_seconds=30,
+        tts_characters=10000) == 3.1515
+
+
+def test_route_video_seconds_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), video_seconds=30)
+    assert record["video_seconds"] == 30
+    assert record["video_cost_usd"] == 3.0
+    assert record["estimated_cost_usd"] == 3.0015
+    # Strong baseline generates on the same model, so the
+    # saving is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "video_seconds" not in plain
+
+
+def test_video_fee_with_unknown_tokens(tmp_path, config):
+    # Video bills per second even when chat tokens are
+    # unknown, and counts toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("generate the launch clip", 0, config,
+                          str(log), video_seconds=30)
+    assert record["estimated_cost_usd"] == 3.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 2
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("generate the launch clip", 0, config,
+                     str(log), video_seconds=30)
+
+
+def test_video_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "30", True):
+        with pytest.raises(ValueError, match="video_seconds"):
+            router.route("fix the typo", 2000, config, str(log),
+                         video_seconds=bad)
+        with pytest.raises(ValueError, match="video_seconds"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), video_seconds=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.10", True):
+        config["video_price_per_second_usd"] = bad_price
+        with pytest.raises(ValueError, match="video_price"):
+            router.validate_config(config)
+
+
+def test_cli_video_seconds_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--video-seconds", "8", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "video seconds: 8 ($0.8000 in video fees)" \
+        in out.stdout
+    assert "estimated cost: $0.8015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--video-seconds", "8",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "video seconds: 16 ($1.6000 in video fees)" \
+        in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["video_seconds"] == 16
+    assert summary["video_cost_usd"] == 1.6
+    assert router.summarise([])["video_seconds"] == 0
