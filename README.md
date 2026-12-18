@@ -482,6 +482,21 @@ estimated cost: $0.3015
 
 The rate is `music_price_per_minute_usd` in `router.json` (0.15 by default; set 0.60 for a hosted lane that rounds up, or `null`/`0` if music generation is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline composes on the same model, so the saving still measures routing alone, and video and music fees stack when a task makes a clip and then scores it. The log records `music_minutes` and `music_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals music minutes and their fees.
 
+### Dubbing fees
+
+Dubbing a video or podcast into another language bills per billed minute on its own model, not by chat tokens and not by the translation characters or speech a task also pays for: ElevenLabs Dubbing v1 lists $0.50 per minute without a watermark ($0.33 with), while Dubbing v2 lists $2.20. Billed minutes are source minutes times target languages, so a 10-minute video in three languages is 30 billed minutes. Count them with `--dubbing-minutes` (fractions bill pro rata):
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --dubbing-minutes 2
+```
+
+```text
+dubbing minutes: 2.0 ($1.0000 in dubbing fees)
+estimated cost: $1.0015
+```
+
+The rate is `dubbing_price_per_minute_usd` in `router.json` (0.50 by default; set 2.20 for an expressive lane, or `null`/`0` if dubbing is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline dubs on the same model, so the saving still measures routing alone, and translation and dubbing fees stack when a task translates a script and then dubs it. The log records `dubbing_minutes` and `dubbing_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals dubbing minutes and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -665,7 +680,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-241 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+247 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
