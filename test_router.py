@@ -3772,3 +3772,125 @@ def test_cli_translation_characters_batch_and_stats(tmp_path):
     assert summary["translation_characters"] == 100_000
     assert summary["translation_cost_usd"] == 2.0
     assert router.summarise([])["translation_characters"] == 0
+
+
+def test_estimate_cost_music_fee(config):
+    # Cheap at 2000 tokens is $0.0015; generating two
+    # minutes of music at $0.15 per minute adds $0.30.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        music_minutes=2) == 0.3015
+    # Fractional minutes bill pro rata: a 30-second sting.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        music_minutes=0.5) == 0.0765
+    # A hosted lane at $0.60 per minute can say so.
+    config["music_price_per_minute_usd"] = 0.60
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        music_minutes=2) == 1.2015
+    # Null or 0 means music generation carries no fee.
+    for free in (None, 0):
+        config["music_price_per_minute_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            music_minutes=2) == 0.0015
+    # No price declared keeps the usual $0.15 rate.
+    del config["music_price_per_minute_usd"]
+    assert router.music_cost(config, 2) == 0.3
+
+
+def test_music_fee_flat_across_lanes(config):
+    # Batch, service tier and data residency move the chat
+    # tokens only; the separate music model is flat.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        music_minutes=2) == 0.30075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        music_minutes=2) == 0.303
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        music_minutes=2) == 0.30165
+    # Video and music stack: make the clip, then score it
+    # (8 seconds at $0.10 per second).
+    assert router.estimate_cost(
+        "cheap", 2000, config, video_seconds=8,
+        music_minutes=2) == 1.1015
+
+
+def test_route_music_minutes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), music_minutes=2)
+    assert record["music_minutes"] == 2
+    assert record["music_cost_usd"] == 0.3
+    assert record["estimated_cost_usd"] == 0.3015
+    # Strong baseline composes on the same model, so the
+    # saving is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "music_minutes" not in plain
+
+
+def test_music_fee_with_unknown_tokens(tmp_path, config):
+    # Music bills per minute even when chat tokens are
+    # unknown, and counts toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("compose the theme", 0, config,
+                          str(log), music_minutes=2)
+    assert record["estimated_cost_usd"] == 0.3
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.2
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("compose the theme", 0, config,
+                     str(log), music_minutes=2)
+
+
+def test_music_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "2", True):
+        with pytest.raises(ValueError,
+                           match="music_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         music_minutes=bad)
+        with pytest.raises(ValueError,
+                           match="music_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               music_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.15", True):
+        config["music_price_per_minute_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="music_price_per_minute"):
+            router.validate_config(config)
+
+
+def test_cli_music_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--music-minutes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "music minutes: 2.0 " \
+        "($0.3000 in music generation fees)" in out.stdout
+    assert "estimated cost: $0.3015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("compose the launch track\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--music-minutes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "music minutes: 4.0 " \
+        "($0.6000 in music generation fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["music_minutes"] == 4.0
+    assert summary["music_cost_usd"] == 0.6
+    assert router.summarise([])["music_minutes"] == 0
