@@ -3550,3 +3550,108 @@ def test_cli_generated_images_batch_and_stats(tmp_path):
     assert summary["generated_images"] == 20
     assert summary["image_generation_cost_usd"] == 0.8
     assert router.summarise([])["generated_images"] == 0
+
+def test_estimate_cost_ocr_fee(config):
+    # Cheap at 2000 tokens is $0.0015; reading 250
+    # scanned pages at $4 per 1,000 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config, ocr_pages=250) == 1.0015
+    # A plain-text lane at $1.50 per 1,000 can say so.
+    config["ocr_price_per_1k_pages_usd"] = 1.5
+    assert router.estimate_cost(
+        "cheap", 2000, config, ocr_pages=250) == 0.3765
+    # Null or 0 means OCR carries no fee.
+    for free in (None, 0):
+        config["ocr_price_per_1k_pages_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config, ocr_pages=250) == 0.0015
+    # No price declared keeps the usual $4 rate.
+    del config["ocr_price_per_1k_pages_usd"]
+    assert router.ocr_cost(config, 100) == 0.4
+
+
+def test_ocr_fee_flat_across_lanes(config):
+    # Batch, service tier and data residency move the chat
+    # tokens only; the separate OCR model is flat.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        ocr_pages=250) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        ocr_pages=250) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        ocr_pages=250) == 1.00165
+    # OCR and embedding stack: read the corpus, then
+    # index it (1M embedding tokens at $0.02).
+    assert router.estimate_cost(
+        "cheap", 2000, config, ocr_pages=250,
+        embedding_tokens=1_000_000) == 1.0215
+
+
+def test_route_ocr_pages_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), ocr_pages=250)
+    assert record["ocr_pages"] == 250
+    assert record["ocr_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    # Strong baseline reads on the same OCR model, so the
+    # saving is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "ocr_pages" not in plain
+
+
+def test_ocr_fee_with_unknown_tokens(tmp_path, config):
+    # Pages bill per page even when chat tokens are
+    # unknown, and count toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("read the scanned archive", 0, config,
+                          str(log), ocr_pages=250)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("read the scanned archive", 0, config,
+                     str(log), ocr_pages=250)
+
+
+def test_ocr_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "250", 2.5, True):
+        with pytest.raises(ValueError, match="ocr_pages"):
+            router.route("fix the typo", 2000, config, str(log),
+                         ocr_pages=bad)
+        with pytest.raises(ValueError, match="ocr_pages"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), ocr_pages=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "4", True):
+        config["ocr_price_per_1k_pages_usd"] = bad_price
+        with pytest.raises(ValueError,
+                           match="ocr_price_per_1k_pages"):
+            router.validate_config(config)
+
+
+def test_cli_ocr_pages_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--ocr-pages", "250", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "ocr pages: 250 ($1.0000 in OCR fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--ocr-pages", "250",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "ocr pages: 500 ($2.0000 in OCR fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["ocr_pages"] == 500
+    assert summary["ocr_cost_usd"] == 2.0
+    assert router.summarise([])["ocr_pages"] == 0
