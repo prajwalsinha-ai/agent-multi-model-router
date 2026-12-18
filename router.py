@@ -245,6 +245,15 @@ def default_config():
         # null or 0 if OCR is free or self-hosted, or 1.5
         # for a plain-text lane.
         "ocr_price_per_1k_pages_usd": 4,
+        # Translating text bills per source character on
+        # its own model, apart from the routed chat model
+        # and apart from speech characters: Google Cloud
+        # Translation lists $20 per 1M characters for its
+        # neural model, Azure AI Translator $10, and
+        # DeepL $27.50 past its included volume. Set to
+        # null or 0 if translation is free or self-hosted,
+        # or 10 for a cheaper lane.
+        "translation_price_per_1m_characters_usd": 20,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -492,6 +501,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "ocr_price_per_1k_pages_usd must be a "
+            "non-negative number"
+        )
+    translation_price = config.get(
+        "translation_price_per_1m_characters_usd", 20)
+    if translation_price is not None and (
+        isinstance(translation_price, bool)
+        or not isinstance(translation_price, (int, float))
+        or translation_price < 0
+    ):
+        raise ValueError(
+            "translation_price_per_1m_characters_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -873,6 +893,27 @@ def ocr_cost(config, ocr_pages):
     return round(ocr_pages / 1_000 * price, 6)
 
 
+def translation_cost(config, translation_characters):
+    """Per-character fee for translation, in USD.
+
+    Missing price means the usual $20 per 1M source
+    characters (Google Cloud Translation neural model;
+    Azure AI Translator lists $10 and DeepL $27.50 past
+    its included volume); null means translation carries
+    no fee. It runs on its own model, so the fee follows
+    the characters translated, not the routed model's
+    tokens, and neither the batch lane, service tier nor
+    data residency changes it. This is the flat
+    per-character meter, apart from the speech
+    characters a task later reads aloud.
+    """
+    price = config.get(
+        "translation_price_per_1m_characters_usd", 20)
+    if not translation_characters or not price:
+        return 0.0
+    return round(translation_characters / 1_000_000 * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1073,7 +1114,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   embedding_tokens=None,
                   transcription_minutes=None,
                   tts_characters=None, video_seconds=None,
-                  generated_images=None, ocr_pages=None):
+                  generated_images=None, ocr_pages=None,
+                  translation_characters=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1199,6 +1241,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     tokens, unchanged by batch lane, service tier and
     data residency, and stacks with the embedding fee
     when a task reads a corpus and then indexes it.
+    translation_characters adds the per-character
+    translation fee (see translation_cost): translating
+    text bills flat per source character on a separate
+    model, apart from speech characters, owed with
+    unknown chat tokens, unchanged by batch lane,
+    service tier and data residency, and stacks with
+    the OCR fee when a task reads a document and then
+    translates it.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1215,7 +1265,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     container fee, the vector-storage rent, the cache rent,
     the per-request fee, the rerank fee, the embedding
     fee, the transcription fee, the speech fee, the video fee
-    the image generation fee and the OCR fee. Returns 0.0 when tokens is unknown and no searches,
+    the image generation fee, the OCR fee and the
+    translation fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1240,7 +1291,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      + video_cost(config, video_seconds)
                      + image_generation_cost(
                          config, generated_images)
-                     + ocr_cost(config, ocr_pages), 6)
+                     + ocr_cost(config, ocr_pages)
+                     + translation_cost(
+                         config, translation_characters), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1333,7 +1386,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + video_cost(config, video_seconds)
                  + image_generation_cost(
                      config, generated_images)
-                 + ocr_cost(config, ocr_pages), 6)
+                 + ocr_cost(config, ocr_pages)
+                 + translation_cost(
+                     config, translation_characters), 6)
 
 
 def month_spent(records, now=None):
@@ -1368,7 +1423,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           search_context_size=None, rerank_searches=None,
           embedding_tokens=None,
           transcription_minutes=None, tts_characters=None,
-          video_seconds=None, generated_images=None, ocr_pages=None):
+          video_seconds=None, generated_images=None, ocr_pages=None,
+          translation_characters=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1569,6 +1625,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     the same baseline and budget treatment as the
     search fees. The log records "ocr_pages" and
     "ocr_cost_usd".
+    translation_characters: source characters this task
+    will translate, priced at
+    translation_price_per_1m_characters_usd ($20 per
+    1M by default) on top of the token cost, with the
+    same baseline and budget treatment as the search
+    fees. The log records "translation_characters" and
+    "translation_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1658,6 +1721,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "ocr_pages must be a non-negative whole number"
+        )
+    if translation_characters is not None and (
+        isinstance(translation_characters, bool)
+        or not isinstance(translation_characters, int)
+        or translation_characters < 0
+    ):
+        raise ValueError(
+            "translation_characters must be a "
+            "non-negative whole number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -1895,7 +1967,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          tts_characters=tts_characters,
                          video_seconds=video_seconds,
                          generated_images=generated_images,
-                         ocr_pages=ocr_pages)
+                         ocr_pages=ocr_pages,
+                         translation_characters=(
+                             translation_characters))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -1932,7 +2006,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          tts_characters=tts_characters,
                          video_seconds=video_seconds,
                          generated_images=generated_images,
-                         ocr_pages=ocr_pages)
+                         ocr_pages=ocr_pages,
+                         translation_characters=(
+                             translation_characters))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2079,6 +2155,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     if ocr_pages is not None:
         record["ocr_pages"] = ocr_pages
         record["ocr_cost_usd"] = ocr_cost(config, ocr_pages)
+    if translation_characters is not None:
+        record["translation_characters"] = translation_characters
+        record["translation_cost_usd"] = translation_cost(
+            config, translation_characters)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2124,7 +2204,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 search_context_size=None, rerank_searches=None,
                 embedding_tokens=None,
                 transcription_minutes=None, tts_characters=None,
-                video_seconds=None, generated_images=None, ocr_pages=None):
+                video_seconds=None, generated_images=None, ocr_pages=None,
+          translation_characters=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2241,6 +2322,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
     ):
         raise ValueError(
             "ocr_pages must be a non-negative whole number"
+        )
+    if translation_characters is not None and (
+        isinstance(translation_characters, bool)
+        or not isinstance(translation_characters, int)
+        or translation_characters < 0
+    ):
+        raise ValueError(
+            "translation_characters must be a "
+            "non-negative whole number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -2371,7 +2461,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          tts_characters=tts_characters,
                          video_seconds=video_seconds,
                          generated_images=generated_images,
-                         ocr_pages=ocr_pages)
+                         ocr_pages=ocr_pages,
+                         translation_characters=(
+                             translation_characters))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -2579,6 +2671,12 @@ def summarise(records):
         "ocr_cost_usd": round(sum(
             r.get("ocr_cost_usd", 0.0) for r in records
         ), 4),
+        "translation_characters": sum(
+            r.get("translation_characters", 0) for r in records
+        ),
+        "translation_cost_usd": round(sum(
+            r.get("translation_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -2623,7 +2721,9 @@ def cmd_route(args):
                        tts_characters=args.tts_characters,
                        video_seconds=args.video_seconds,
                        generated_images=args.generated_images,
-                       ocr_pages=args.ocr_pages)
+                       ocr_pages=args.ocr_pages,
+                       translation_characters=(
+                           args.translation_characters))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -2795,6 +2895,13 @@ def cmd_route(args):
             f"ocr pages: {record['ocr_pages']} "
             f"(${record['ocr_cost_usd']:.4f} in OCR fees)"
         )
+    if record.get("translation_characters"):
+        print(
+            f"translation characters: "
+            f"{record['translation_characters']} "
+            f"(${record['translation_cost_usd']:.4f} in "
+            "translation fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -2808,7 +2915,8 @@ def cmd_route(args):
             or record.get("tts_characters")
             or record.get("video_seconds")
             or record.get("generated_images")
-            or record.get("ocr_pages")):
+            or record.get("ocr_pages")
+            or record.get("translation_characters")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -2870,7 +2978,9 @@ def cmd_route_batch(args):
                        tts_characters=args.tts_characters,
                        video_seconds=args.video_seconds,
                        generated_images=args.generated_images,
-                       ocr_pages=args.ocr_pages)
+                       ocr_pages=args.ocr_pages,
+                       translation_characters=(
+                           args.translation_characters))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -3057,6 +3167,13 @@ def cmd_stats(args):
         print(
             f"ocr pages: {summary['ocr_pages']} "
             f"(${summary['ocr_cost_usd']:.4f} in OCR fees)"
+        )
+    if summary.get("translation_characters"):
+        print(
+            f"translation characters: "
+            f"{summary['translation_characters']} "
+            f"(${summary['translation_cost_usd']:.4f} in "
+            "translation fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -3372,6 +3489,14 @@ def main(argv=None):
                               "(ocr_price_per_1k_pages_usd, "
                               "$4 per 1,000 pages "
                               "by default)")
+    p_route.add_argument("--translation-characters", type=int,
+                         default=None,
+                         help="Source characters this task "
+                              "will translate, priced per "
+                              "character on top of chat "
+                              "tokens (translation_price_"
+                              "per_1m_characters_usd, $20 "
+                              "per 1M by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -3538,6 +3663,13 @@ def main(argv=None):
                               "read, priced per page "
                               "on top of chat tokens "
                               "($4 per 1,000 pages by default)")
+    p_batch.add_argument("--translation-characters", type=int,
+                         default=None,
+                         help="Source characters per task "
+                              "to translate, priced per "
+                              "character on top of chat "
+                              "tokens ($20 per 1M by "
+                              "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
