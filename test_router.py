@@ -3655,3 +3655,120 @@ def test_cli_ocr_pages_batch_and_stats(tmp_path):
     assert summary["ocr_pages"] == 500
     assert summary["ocr_cost_usd"] == 2.0
     assert router.summarise([])["ocr_pages"] == 0
+
+def test_estimate_cost_translation_fee(config):
+    # Cheap at 2000 tokens is $0.0015; translating
+    # 50,000 source characters at $20 per 1M adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        translation_characters=50_000) == 1.0015
+    # A cheaper lane at $10 per 1M can say so.
+    config["translation_price_per_1m_characters_usd"] = 10
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        translation_characters=50_000) == 0.5015
+    # Null or 0 means translation carries no fee.
+    for free in (None, 0):
+        config["translation_price_per_1m_characters_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            translation_characters=50_000) == 0.0015
+    # No price declared keeps the usual $20 rate.
+    del config["translation_price_per_1m_characters_usd"]
+    assert router.translation_cost(config, 100_000) == 2.0
+
+
+def test_translation_fee_flat_across_lanes(config):
+    # Batch, service tier and data residency move the chat
+    # tokens only; the separate translation model is flat.
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        translation_characters=50_000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        translation_characters=50_000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        translation_characters=50_000) == 1.00165
+    # OCR and translation stack: read the document, then
+    # translate it (250 pages at $4 per 1,000).
+    assert router.estimate_cost(
+        "cheap", 2000, config, ocr_pages=250,
+        translation_characters=50_000) == 2.0015
+
+
+def test_route_translation_characters_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("translate the changelog", 2000, config,
+                          str(log), translation_characters=50_000)
+    assert record["translation_characters"] == 50_000
+    assert record["translation_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    # Strong baseline translates on the same model, so the
+    # saving is the plain routing saving: $0.018 - $0.0015.
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "translation_characters" not in plain
+
+
+def test_translation_fee_with_unknown_tokens(tmp_path, config):
+    # Characters bill per character even when chat tokens
+    # are unknown, and count toward the budget.
+    log = tmp_path / "log.jsonl"
+    record = router.route("translate the archive", 0, config,
+                          str(log), translation_characters=50_000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("translate the archive", 0, config,
+                     str(log), translation_characters=50_000)
+
+
+def test_translation_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "50000", 2.5, True):
+        with pytest.raises(ValueError,
+                           match="translation_characters"):
+            router.route("fix the typo", 2000, config, str(log),
+                         translation_characters=bad)
+        with pytest.raises(ValueError,
+                           match="translation_characters"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               translation_characters=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "20", True):
+        config["translation_price_per_1m_characters_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="translation_price_per_1m_characters"):
+            router.validate_config(config)
+
+
+def test_cli_translation_characters_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--translation-characters", "50000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "translation characters: 50000 " \
+        "($1.0000 in translation fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("translate the changelog\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--translation-characters", "50000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "translation characters: 100000 " \
+        "($2.0000 in translation fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["translation_characters"] == 100_000
+    assert summary["translation_cost_usd"] == 2.0
+    assert router.summarise([])["translation_characters"] == 0
