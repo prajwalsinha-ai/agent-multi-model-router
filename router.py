@@ -263,6 +263,14 @@ def default_config():
         # music generation is free or self-hosted, or
         # 0.60 for a hosted lane that rounds up.
         "music_price_per_minute_usd": 0.15,
+        # Dubbing bills per billed minute (source minutes
+        # times target languages) on its own model, apart
+        # from translation characters or speech: ElevenLabs
+        # Dubbing v1 lists $0.50 per minute without a
+        # watermark ($0.33 with), Dubbing v2 $2.20. Set to
+        # null or 0 if dubbing is free or self-hosted, or
+        # 2.20 for the expressive lane.
+        "dubbing_price_per_minute_usd": 0.50,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -531,6 +539,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "music_price_per_minute_usd must be a "
+            "non-negative number"
+        )
+    dubbing_price = config.get(
+        "dubbing_price_per_minute_usd", 0.50)
+    if dubbing_price is not None and (
+        isinstance(dubbing_price, bool)
+        or not isinstance(dubbing_price, (int, float))
+        or dubbing_price < 0
+    ):
+        raise ValueError(
+            "dubbing_price_per_minute_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -953,6 +972,25 @@ def music_cost(config, music_minutes):
     return round(music_minutes * price, 6)
 
 
+def dubbing_cost(config, dubbing_minutes):
+    """Per-minute fee for dubbing audio/video, in USD.
+
+    Missing price means the usual $0.50 per billed
+    minute (ElevenLabs Dubbing v1 without a watermark;
+    $0.33 with, Dubbing v2 $2.20); null means dubbing
+    carries no fee. Billed minutes are source minutes
+    times target languages, so a 10-minute video in
+    three languages is 30. It runs on its own model,
+    so neither the batch lane, service tier nor data
+    residency changes it, apart from the translation
+    characters and speech a task also pays for.
+    """
+    price = config.get("dubbing_price_per_minute_usd", 0.50)
+    if not dubbing_minutes or not price:
+        return 0.0
+    return round(dubbing_minutes * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1155,7 +1193,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   tts_characters=None, video_seconds=None,
                   generated_images=None, ocr_pages=None,
                   translation_characters=None,
-                  music_minutes=None):
+                  music_minutes=None, dubbing_minutes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1296,6 +1334,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     with unknown chat tokens, unchanged by batch lane,
     service tier and data residency, and stacks with
     the video fee when a task scores its clip.
+    dubbing_minutes adds the per-minute dubbing fee
+    (see dubbing_cost): dubbing bills flat per billed
+    minute (source minutes times target languages) on
+    a separate model, owed with unknown chat tokens,
+    unchanged by batch lane, service tier and data
+    residency, and stacks with the translation fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1313,8 +1357,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the per-request fee, the rerank fee, the embedding
     fee, the transcription fee, the speech fee, the video fee
     the image generation fee, the OCR fee and the
-    translation fee and the
-    music fee. Returns 0.0 when tokens is unknown and no searches,
+    translation fee, the
+    music fee and the dubbing fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1342,7 +1386,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      + ocr_cost(config, ocr_pages)
                      + translation_cost(
                          config, translation_characters)
-                     + music_cost(config, music_minutes), 6)
+                     + music_cost(config, music_minutes)
+                     + dubbing_cost(config, dubbing_minutes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1438,7 +1483,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + ocr_cost(config, ocr_pages)
                  + translation_cost(
                      config, translation_characters)
-                 + music_cost(config, music_minutes), 6)
+                 + music_cost(config, music_minutes)
+                     + dubbing_cost(config, dubbing_minutes), 6)
 
 
 def month_spent(records, now=None):
@@ -1475,7 +1521,7 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           transcription_minutes=None, tts_characters=None,
           video_seconds=None, generated_images=None, ocr_pages=None,
           translation_characters=None,
-          music_minutes=None):
+          music_minutes=None, dubbing_minutes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1689,6 +1735,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cost, with the same baseline and budget treatment
     as the search fees. The log records
     "music_minutes" and "music_cost_usd".
+    dubbing_minutes: billed minutes of dubbing (source
+    minutes times target languages), priced at
+    dubbing_price_per_minute_usd ($0.50 per minute by
+    default) on top of the token cost, with the same
+    baseline and budget treatment as the search fees.
+    The log records "dubbing_minutes" and
+    "dubbing_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1795,6 +1848,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "music_minutes must be a non-negative number"
+        )
+    if dubbing_minutes is not None and (
+        isinstance(dubbing_minutes, bool)
+        or not isinstance(dubbing_minutes, (int, float))
+        or dubbing_minutes < 0
+    ):
+        raise ValueError(
+            "dubbing_minutes must be a non-negative number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -2035,7 +2096,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          ocr_pages=ocr_pages,
                          translation_characters=(
                              translation_characters),
-                         music_minutes=music_minutes)
+                         music_minutes=music_minutes,
+                         dubbing_minutes=dubbing_minutes)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2075,7 +2137,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          ocr_pages=ocr_pages,
                          translation_characters=(
                              translation_characters),
-                         music_minutes=music_minutes)
+                         music_minutes=music_minutes,
+                         dubbing_minutes=dubbing_minutes)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2230,6 +2293,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["music_minutes"] = music_minutes
         record["music_cost_usd"] = music_cost(
             config, music_minutes)
+    if dubbing_minutes is not None:
+        record["dubbing_minutes"] = dubbing_minutes
+        record["dubbing_cost_usd"] = dubbing_cost(
+            config, dubbing_minutes)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2277,7 +2344,7 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 transcription_minutes=None, tts_characters=None,
                 video_seconds=None, generated_images=None, ocr_pages=None,
           translation_characters=None,
-          music_minutes=None):
+          music_minutes=None, dubbing_minutes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2412,6 +2479,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
         raise ValueError(
             "music_minutes must be a non-negative number"
         )
+    if dubbing_minutes is not None and (
+        isinstance(dubbing_minutes, bool)
+        or not isinstance(dubbing_minutes, (int, float))
+        or dubbing_minutes < 0
+    ):
+        raise ValueError(
+            "dubbing_minutes must be a non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -2544,7 +2619,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          ocr_pages=ocr_pages,
                          translation_characters=(
                              translation_characters),
-                         music_minutes=music_minutes)
+                         music_minutes=music_minutes,
+                         dubbing_minutes=dubbing_minutes)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -2764,6 +2840,12 @@ def summarise(records):
         "music_cost_usd": round(sum(
             r.get("music_cost_usd", 0.0) for r in records
         ), 4),
+        "dubbing_minutes": round(sum(
+            r.get("dubbing_minutes", 0) for r in records
+        ), 6),
+        "dubbing_cost_usd": round(sum(
+            r.get("dubbing_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -2811,7 +2893,8 @@ def cmd_route(args):
                        ocr_pages=args.ocr_pages,
                        translation_characters=(
                            args.translation_characters),
-                       music_minutes=args.music_minutes)
+                       music_minutes=args.music_minutes,
+                       dubbing_minutes=args.dubbing_minutes)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -2996,6 +3079,12 @@ def cmd_route(args):
             f"(${record['music_cost_usd']:.4f} in "
             "music generation fees)"
         )
+    if record.get("dubbing_minutes"):
+        print(
+            f"dubbing minutes: {record['dubbing_minutes']} "
+            f"(${record['dubbing_cost_usd']:.4f} in "
+            "dubbing fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3011,7 +3100,8 @@ def cmd_route(args):
             or record.get("generated_images")
             or record.get("ocr_pages")
             or record.get("translation_characters")
-            or record.get("music_minutes")):
+            or record.get("music_minutes")
+            or record.get("dubbing_minutes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -3076,7 +3166,8 @@ def cmd_route_batch(args):
                        ocr_pages=args.ocr_pages,
                        translation_characters=(
                            args.translation_characters),
-                       music_minutes=args.music_minutes)
+                       music_minutes=args.music_minutes,
+                       dubbing_minutes=args.dubbing_minutes)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -3276,6 +3367,12 @@ def cmd_stats(args):
             f"music minutes: {summary['music_minutes']} "
             f"(${summary['music_cost_usd']:.4f} in "
             "music generation fees)"
+        )
+    if summary.get("dubbing_minutes"):
+        print(
+            f"dubbing minutes: {summary['dubbing_minutes']} "
+            f"(${summary['dubbing_cost_usd']:.4f} in "
+            "dubbing fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -3607,6 +3704,15 @@ def main(argv=None):
                               "tokens (music_price_per_"
                               "minute_usd, $0.15 per "
                               "minute by default)")
+    p_route.add_argument("--dubbing-minutes", type=float,
+                         default=None,
+                         help="Billed minutes of dubbing "
+                              "(source minutes times "
+                              "target languages), priced "
+                              "per minute on top of chat "
+                              "tokens (dubbing_price_per_"
+                              "minute_usd, $0.50 per "
+                              "minute by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -3787,6 +3893,14 @@ def main(argv=None):
                               "minute on top of chat "
                               "tokens ($0.15 per minute "
                               "by default)")
+    p_batch.add_argument("--dubbing-minutes", type=float,
+                         default=None,
+                         help="Billed minutes of dubbing "
+                              "per task (source minutes "
+                              "times target languages), "
+                              "priced per minute on top "
+                              "of chat tokens ($0.50 per "
+                              "minute by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
