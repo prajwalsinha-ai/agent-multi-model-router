@@ -542,6 +542,21 @@ estimated cost: $0.0515
 
 The rate is `browser_price_per_hour_usd` in `router.json` (0.10 by default; set 0.08 for a scale plan, or `null`/`0` if the browser is free or runs on your own machine). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline holds the same session, so the saving still measures routing alone, and browser and code-execution fees stack when a task browses and then runs code. The log records `browser_minutes`, `browser_billed_minutes` and `browser_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals browser minutes, billed minutes and their fees.
 
+### Voice call fees
+
+A live voice-agent call bills per minute of call time on its own platform, apart from the chat tokens driving it and any transcription or speech a task also pays for: Retell lists $0.07 to $0.31 per minute all in (voice infrastructure $0.055, billed per second, with calls under 10 seconds that start with a greeting billing as 10), while Vapi charges $0.05 per minute for hosting plus the transcriber, model and voice at provider cost, about $0.08 to $0.13 per minute all in before telephony. A support agent that talks for ten minutes pays for the whole call, silence included, so count it with `--voice-call-minutes` (fractions bill pro rata past the minimum):
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --voice-call-minutes 10
+```
+
+```text
+voice call minutes: 10.0 (10.0 billed, $0.7000 in voice call fees)
+estimated cost: $0.7015
+```
+
+The rate is `voice_call_price_per_minute_usd` in `router.json` (0.07 by default; set 0.12 for a typical all-in lane with telephony, or `null`/`0` if calls are free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline takes the same call, so the saving still measures routing alone, and voice call and browser session fees stack when a task calls a customer and then checks a page. The log records `voice_call_minutes`, `voice_call_billed_minutes` and `voice_call_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals voice call minutes, billed minutes and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -725,7 +740,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-265 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+271 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
