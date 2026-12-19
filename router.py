@@ -278,6 +278,16 @@ def default_config():
         # null or 0 if sound effects are free or
         # self-hosted.
         "sound_effect_price_per_minute_usd": 0.12,
+        # Avatar presenter video bills per minute of
+        # finished video on its own engine, apart from
+        # generated clip seconds or speech: HeyGen lists
+        # $0.99 per minute for a standard photo or studio
+        # avatar ($0.60 for its cheapest digital twin,
+        # $7.20 for the highest-fidelity engine), charged
+        # by the actual seconds generated. Set to null or
+        # 0 if avatar video is free or self-hosted, or
+        # 7.20 for a premium engine.
+        "avatar_price_per_minute_usd": 0.99,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -568,6 +578,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "sound_effect_price_per_minute_usd must be a "
+            "non-negative number"
+        )
+    avatar_price = config.get(
+        "avatar_price_per_minute_usd", 0.99)
+    if avatar_price is not None and (
+        isinstance(avatar_price, bool)
+        or not isinstance(avatar_price, (int, float))
+        or avatar_price < 0
+    ):
+        raise ValueError(
+            "avatar_price_per_minute_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1027,6 +1048,26 @@ def sound_effect_cost(config, sound_effect_minutes):
     return round(sound_effect_minutes * price, 6)
 
 
+def avatar_cost(config, avatar_minutes):
+    """Per-minute fee for avatar presenter video, in USD.
+
+    Missing price means the usual $0.99 per minute
+    (HeyGen standard photo or studio avatar; $0.60 for
+    its cheapest digital twin, $7.20 for the
+    highest-fidelity engine, charged by actual seconds
+    generated); null means avatar video carries no
+    fee. It runs on its own engine, so neither the
+    batch lane, service tier nor data residency
+    changes the fee, apart from the clip seconds and
+    dubbing a task also pays for.
+    """
+    price = config.get(
+        "avatar_price_per_minute_usd", 0.99)
+    if not avatar_minutes or not price:
+        return 0.0
+    return round(avatar_minutes * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1230,7 +1271,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   generated_images=None, ocr_pages=None,
                   translation_characters=None,
                   music_minutes=None, dubbing_minutes=None,
-          sound_effect_minutes=None):
+          sound_effect_minutes=None,
+          avatar_minutes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1383,6 +1425,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     model, owed with unknown chat tokens, unchanged by
     batch lane, service tier and data residency, and
     stacks with the music fee.
+    avatar_minutes adds the per-minute avatar video
+    fee (see avatar_cost): a presenter clip bills flat
+    per minute of finished video on a separate engine,
+    owed with unknown chat tokens, unchanged by batch
+    lane, service tier and data residency, and stacks
+    with the video fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1401,7 +1449,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     fee, the transcription fee, the speech fee, the video fee
     the image generation fee, the OCR fee and the
     translation fee, the
-    music fee, the dubbing fee and the sound effect fee. Returns 0.0 when tokens is unknown and no searches,
+    music fee, the dubbing fee, the sound effect fee
+    and the avatar fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1432,7 +1481,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                      + music_cost(config, music_minutes)
                  + dubbing_cost(config, dubbing_minutes)
                  + sound_effect_cost(
-                     config, sound_effect_minutes), 6)
+                     config, sound_effect_minutes)
+                 + avatar_cost(config, avatar_minutes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1531,7 +1581,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + music_cost(config, music_minutes)
                  + dubbing_cost(config, dubbing_minutes)
                  + sound_effect_cost(
-                     config, sound_effect_minutes), 6)
+                     config, sound_effect_minutes)
+                 + avatar_cost(config, avatar_minutes), 6)
 
 
 def month_spent(records, now=None):
@@ -1569,7 +1620,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           video_seconds=None, generated_images=None, ocr_pages=None,
           translation_characters=None,
           music_minutes=None, dubbing_minutes=None,
-          sound_effect_minutes=None):
+          sound_effect_minutes=None,
+          avatar_minutes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1798,6 +1850,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     search fees. The log records
     "sound_effect_minutes" and
     "sound_effect_cost_usd".
+    avatar_minutes: minutes of avatar presenter video
+    this task will generate, priced at
+    avatar_price_per_minute_usd ($0.99 per minute by
+    default) on top of the token cost, with the same
+    baseline and budget treatment as the search fees.
+    The log records "avatar_minutes" and
+    "avatar_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1920,6 +1979,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "sound_effect_minutes must be a "
+            "non-negative number"
+        )
+    if avatar_minutes is not None and (
+        isinstance(avatar_minutes, bool)
+        or not isinstance(avatar_minutes, (int, float))
+        or avatar_minutes < 0
+    ):
+        raise ValueError(
+            "avatar_minutes must be a "
             "non-negative number"
         )
     if code_execution_minutes is not None and (
@@ -2164,7 +2232,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          music_minutes=music_minutes,
                          dubbing_minutes=dubbing_minutes,
                          sound_effect_minutes=(
-                             sound_effect_minutes))
+                             sound_effect_minutes),
+                         avatar_minutes=avatar_minutes)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2207,7 +2276,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          music_minutes=music_minutes,
                          dubbing_minutes=dubbing_minutes,
                          sound_effect_minutes=(
-                             sound_effect_minutes))
+                             sound_effect_minutes),
+                         avatar_minutes=avatar_minutes)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2370,6 +2440,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["sound_effect_minutes"] = sound_effect_minutes
         record["sound_effect_cost_usd"] = sound_effect_cost(
             config, sound_effect_minutes)
+    if avatar_minutes is not None:
+        record["avatar_minutes"] = avatar_minutes
+        record["avatar_cost_usd"] = avatar_cost(
+            config, avatar_minutes)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2418,7 +2492,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                 video_seconds=None, generated_images=None, ocr_pages=None,
           translation_characters=None,
           music_minutes=None, dubbing_minutes=None,
-          sound_effect_minutes=None):
+          sound_effect_minutes=None,
+          avatar_minutes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2570,6 +2645,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "sound_effect_minutes must be a "
             "non-negative number"
         )
+    if avatar_minutes is not None and (
+        isinstance(avatar_minutes, bool)
+        or not isinstance(avatar_minutes, (int, float))
+        or avatar_minutes < 0
+    ):
+        raise ValueError(
+            "avatar_minutes must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -2705,7 +2789,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          music_minutes=music_minutes,
                          dubbing_minutes=dubbing_minutes,
                          sound_effect_minutes=(
-                             sound_effect_minutes))
+                             sound_effect_minutes),
+                         avatar_minutes=avatar_minutes)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -2937,6 +3022,12 @@ def summarise(records):
         "sound_effect_cost_usd": round(sum(
             r.get("sound_effect_cost_usd", 0.0) for r in records
         ), 4),
+        "avatar_minutes": round(sum(
+            r.get("avatar_minutes", 0) for r in records
+        ), 6),
+        "avatar_cost_usd": round(sum(
+            r.get("avatar_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -2987,7 +3078,8 @@ def cmd_route(args):
                        music_minutes=args.music_minutes,
                        dubbing_minutes=args.dubbing_minutes,
                        sound_effect_minutes=(
-                           args.sound_effect_minutes))
+                           args.sound_effect_minutes),
+                       avatar_minutes=args.avatar_minutes)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -3185,6 +3277,13 @@ def cmd_route(args):
             f"(${record['sound_effect_cost_usd']:.4f} in "
             "sound effect fees)"
         )
+    if record.get("avatar_minutes"):
+        print(
+            "avatar minutes: "
+            f"{record['avatar_minutes']} "
+            f"(${record['avatar_cost_usd']:.4f} in "
+            "avatar video fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3202,7 +3301,8 @@ def cmd_route(args):
             or record.get("translation_characters")
             or record.get("music_minutes")
             or record.get("dubbing_minutes")
-            or record.get("sound_effect_minutes")):
+            or record.get("sound_effect_minutes")
+            or record.get("avatar_minutes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -3270,7 +3370,8 @@ def cmd_route_batch(args):
                        music_minutes=args.music_minutes,
                        dubbing_minutes=args.dubbing_minutes,
                        sound_effect_minutes=(
-                           args.sound_effect_minutes))
+                           args.sound_effect_minutes),
+                       avatar_minutes=args.avatar_minutes)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -3483,6 +3584,13 @@ def cmd_stats(args):
             f"{summary['sound_effect_minutes']} "
             f"(${summary['sound_effect_cost_usd']:.4f} in "
             "sound effect fees)"
+        )
+    if summary.get("avatar_minutes"):
+        print(
+            "avatar minutes: "
+            f"{summary['avatar_minutes']} "
+            f"(${summary['avatar_cost_usd']:.4f} in "
+            "avatar video fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -3832,6 +3940,15 @@ def main(argv=None):
                               "(sound_effect_price_per_"
                               "minute_usd, $0.12 per "
                               "minute by default)")
+    p_route.add_argument("--avatar-minutes", type=float,
+                         default=None,
+                         help="Minutes of avatar "
+                              "presenter video this task "
+                              "will generate, priced per "
+                              "minute on top of chat "
+                              "tokens (avatar_price_per_"
+                              "minute_usd, $0.99 per "
+                              "minute by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -4027,6 +4144,14 @@ def main(argv=None):
                               "priced per minute on top "
                               "of chat tokens ($0.12 per "
                               "minute by default)")
+    p_batch.add_argument("--avatar-minutes", type=float,
+                         default=None,
+                         help="Minutes of avatar "
+                              "presenter video per task "
+                              "to generate, priced per "
+                              "minute on top of chat "
+                              "tokens ($0.99 per minute "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
