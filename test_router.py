@@ -4120,3 +4120,116 @@ def test_cli_sound_effect_minutes_batch_and_stats(tmp_path):
     assert summary["sound_effect_minutes"] == 4.0
     assert summary["sound_effect_cost_usd"] == 0.48
     assert router.summarise([])["sound_effect_minutes"] == 0
+
+
+def test_estimate_cost_avatar_fee(config):
+    # Cheap at 2000 tokens is $0.0015; one avatar
+    # minute at $0.99 per minute adds $0.99.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        avatar_minutes=1) == 0.9915
+    # Fractional minutes bill pro rata.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        avatar_minutes=0.5) == 0.4965
+    # A pricier engine can say so.
+    config["avatar_price_per_minute_usd"] = 3.00
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        avatar_minutes=1) == 3.0015
+    for free in (None, 0):
+        config["avatar_price_per_minute_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            avatar_minutes=1) == 0.0015
+    del config["avatar_price_per_minute_usd"]
+    assert router.avatar_cost(config, 1) == 0.99
+
+
+def test_avatar_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        avatar_minutes=1) == 0.99075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        avatar_minutes=1) == 0.993
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        avatar_minutes=1) == 0.99165
+    # Avatar and generated clip fees stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, video_seconds=8,
+        avatar_minutes=1) == 1.7915
+
+
+def test_route_avatar_minutes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), avatar_minutes=1)
+    assert record["avatar_minutes"] == 1
+    assert record["avatar_cost_usd"] == 0.99
+    assert record["estimated_cost_usd"] == 0.9915
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "avatar_minutes" not in plain
+
+
+def test_avatar_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("make a presenter video", 0, config,
+                          str(log), avatar_minutes=1)
+    assert record["estimated_cost_usd"] == 0.99
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("make a presenter video", 0, config,
+                     str(log), avatar_minutes=1)
+
+
+def test_avatar_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "1", True):
+        with pytest.raises(ValueError,
+                           match="avatar_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         avatar_minutes=bad)
+        with pytest.raises(ValueError,
+                           match="avatar_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               avatar_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.99", True):
+        config["avatar_price_per_minute_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="avatar_price_per_minute"):
+            router.validate_config(config)
+
+
+def test_cli_avatar_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--avatar-minutes", "1",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "avatar minutes: 1.0 " \
+        "($0.9900 in avatar video fees)" in out.stdout
+    assert "estimated cost: $0.9915" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("make a presenter video\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--avatar-minutes", "1",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "avatar minutes: 2.0 " \
+        "($1.9800 in avatar video fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["avatar_minutes"] == 2.0
+    assert summary["avatar_cost_usd"] == 1.98
+    assert router.summarise([])["avatar_minutes"] == 0
