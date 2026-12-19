@@ -4007,3 +4007,116 @@ def test_cli_dubbing_minutes_batch_and_stats(tmp_path):
     assert summary["dubbing_minutes"] == 4.0
     assert summary["dubbing_cost_usd"] == 2.0
     assert router.summarise([])["dubbing_minutes"] == 0
+
+
+def test_estimate_cost_sound_effect_fee(config):
+    # Cheap at 2000 tokens is $0.0015; two sound effect
+    # minutes at $0.12 per minute add $0.24.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        sound_effect_minutes=2) == 0.2415
+    # Fractional minutes bill pro rata.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        sound_effect_minutes=0.5) == 0.0615
+    # A pricier lane can say so.
+    config["sound_effect_price_per_minute_usd"] = 0.60
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        sound_effect_minutes=2) == 1.2015
+    for free in (None, 0):
+        config["sound_effect_price_per_minute_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            sound_effect_minutes=2) == 0.0015
+    del config["sound_effect_price_per_minute_usd"]
+    assert router.sound_effect_cost(config, 2) == 0.24
+
+
+def test_sound_effect_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        sound_effect_minutes=2) == 0.24075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        sound_effect_minutes=2) == 0.243
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        sound_effect_minutes=2) == 0.24165
+    # Music and sound effects stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, music_minutes=2,
+        sound_effect_minutes=2) == 0.5415
+
+
+def test_route_sound_effect_minutes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), sound_effect_minutes=2)
+    assert record["sound_effect_minutes"] == 2
+    assert record["sound_effect_cost_usd"] == 0.24
+    assert record["estimated_cost_usd"] == 0.2415
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "sound_effect_minutes" not in plain
+
+
+def test_sound_effect_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("make rain sounds", 0, config,
+                          str(log), sound_effect_minutes=2)
+    assert record["estimated_cost_usd"] == 0.24
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.1
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("make rain sounds", 0, config,
+                     str(log), sound_effect_minutes=2)
+
+
+def test_sound_effect_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "2", True):
+        with pytest.raises(ValueError,
+                           match="sound_effect_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         sound_effect_minutes=bad)
+        with pytest.raises(ValueError,
+                           match="sound_effect_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               sound_effect_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.12", True):
+        config["sound_effect_price_per_minute_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="sound_effect_price_per_minute"):
+            router.validate_config(config)
+
+
+def test_cli_sound_effect_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--sound-effect-minutes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "sound effect minutes: 2.0 " \
+        "($0.2400 in sound effect fees)" in out.stdout
+    assert "estimated cost: $0.2415" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("make rain sounds\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--sound-effect-minutes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "sound effect minutes: 4.0 " \
+        "($0.4800 in sound effect fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["sound_effect_minutes"] == 4.0
+    assert summary["sound_effect_cost_usd"] == 0.48
+    assert router.summarise([])["sound_effect_minutes"] == 0
