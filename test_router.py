@@ -4353,3 +4353,123 @@ def test_cli_browser_minutes_batch_and_stats(tmp_path):
     assert summary["browser_billed_minutes"] == 60.0
     assert summary["browser_cost_usd"] == 0.10
     assert router.summarise([])["browser_minutes"] == 0
+
+
+def test_estimate_cost_voice_call_fee(config):
+    # Cheap at 2000 tokens is $0.0015; ten minutes on
+    # a voice call at $0.07 per minute adds $0.70.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        voice_call_minutes=10) == 0.7015
+    # A call under 10 seconds bills the 10-second
+    # minimum: 1/6 minute at $0.07 is $0.011667.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        voice_call_minutes=0.1) == 0.013167
+    assert router.voice_call_billed_minutes(0) == 0
+    assert router.voice_call_billed_minutes(None) == 0
+    # A pricier all-in lane can say so.
+    config["voice_call_price_per_minute_usd"] = 0.12
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        voice_call_minutes=10) == 1.2015
+    for free in (None, 0):
+        config["voice_call_price_per_minute_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            voice_call_minutes=10) == 0.0015
+    del config["voice_call_price_per_minute_usd"]
+    assert router.voice_call_cost(config, 10) == 0.70
+
+
+def test_voice_call_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        voice_call_minutes=10) == 0.70075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        voice_call_minutes=10) == 0.703
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        voice_call_minutes=10) == 0.70165
+    # Voice call and browser session fees stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, browser_minutes=30,
+        voice_call_minutes=10) == 0.7515
+
+
+def test_route_voice_call_minutes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), voice_call_minutes=10)
+    assert record["voice_call_minutes"] == 10
+    assert record["voice_call_billed_minutes"] == 10
+    assert record["voice_call_cost_usd"] == 0.70
+    assert record["estimated_cost_usd"] == 0.7015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "voice_call_minutes" not in plain
+
+
+def test_voice_call_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("call the customer back", 0, config,
+                          str(log), voice_call_minutes=10)
+    assert record["estimated_cost_usd"] == 0.70
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.50
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("call the customer back", 0, config,
+                     str(log), voice_call_minutes=10)
+
+
+def test_voice_call_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "10", True):
+        with pytest.raises(ValueError,
+                           match="voice_call_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         voice_call_minutes=bad)
+        with pytest.raises(ValueError,
+                           match="voice_call_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               voice_call_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.07", True):
+        config["voice_call_price_per_minute_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="voice_call_price_per_minute"):
+            router.validate_config(config)
+
+
+def test_cli_voice_call_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--voice-call-minutes", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "voice call minutes: 10.0 " \
+        "(10.0 billed, $0.7000 in " \
+        "voice call fees)" in out.stdout
+    assert "estimated cost: $0.7015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("call the customer back\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--voice-call-minutes", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "voice call minutes: 20.0 " \
+        "(20.0 billed, $1.4000 in " \
+        "voice call fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["voice_call_minutes"] == 20.0
+    assert summary["voice_call_billed_minutes"] == 20.0
+    assert summary["voice_call_cost_usd"] == 1.40
+    assert router.summarise([])["voice_call_minutes"] == 0
