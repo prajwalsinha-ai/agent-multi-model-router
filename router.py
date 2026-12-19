@@ -288,6 +288,15 @@ def default_config():
         # 0 if avatar video is free or self-hosted, or
         # 7.20 for a premium engine.
         "avatar_price_per_minute_usd": 0.99,
+        # A hosted browser session rents by time, apart
+        # from the tokens driving it or any code container:
+        # Steel and Hyperbrowser list $0.10 per browser
+        # hour, Browserbase $0.12 on Developer and $0.10
+        # on Startup after included hours, with a 1-minute
+        # minimum per session. Set to null or 0 if the
+        # browser is free or runs on your own machine, or
+        # 0.08 for a scale plan.
+        "browser_price_per_hour_usd": 0.10,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -589,6 +598,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "avatar_price_per_minute_usd must be a "
+            "non-negative number"
+        )
+    browser_price = config.get(
+        "browser_price_per_hour_usd", 0.10)
+    if browser_price is not None and (
+        isinstance(browser_price, bool)
+        or not isinstance(browser_price, (int, float))
+        or browser_price < 0
+    ):
+        raise ValueError(
+            "browser_price_per_hour_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1068,6 +1088,41 @@ def avatar_cost(config, avatar_minutes):
     return round(avatar_minutes * price, 6)
 
 
+BROWSER_MINIMUM_MINUTES = 1
+
+
+def browser_billed_minutes(browser_minutes):
+    """Minutes actually billed for one browser session.
+
+    Hosted browsers bill a 1-minute minimum per session,
+    so a 20-second page check costs the same browser
+    time as a 1-minute one; no session bills nothing.
+    """
+    if not browser_minutes:
+        return 0
+    return max(BROWSER_MINIMUM_MINUTES, browser_minutes)
+
+
+def browser_cost(config, browser_minutes):
+    """Session-time fee for a hosted browser, in USD.
+
+    Missing price means the usual $0.10 per browser
+    hour (Steel and Hyperbrowser list $0.10, Browserbase
+    $0.12 on Developer and $0.10 on Startup, Steel
+    $0.08 on Scale); null means the browser carries no
+    fee. The 1-minute minimum applies before the rate
+    (see browser_billed_minutes). It rents apart from
+    the model, so neither the batch lane, service tier
+    nor data residency changes the fee, apart from the
+    code container and search fees a task also pays.
+    """
+    price = config.get("browser_price_per_hour_usd", 0.10)
+    billed = browser_billed_minutes(browser_minutes)
+    if not billed or not price:
+        return 0.0
+    return round(billed / 60 * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1272,7 +1327,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   translation_characters=None,
                   music_minutes=None, dubbing_minutes=None,
           sound_effect_minutes=None,
-          avatar_minutes=None):
+          avatar_minutes=None,
+          browser_minutes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1431,6 +1487,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     owed with unknown chat tokens, unchanged by batch
     lane, service tier and data residency, and stacks
     with the video fee.
+    browser_minutes adds the hosted browser session
+    fee (see browser_cost): a cloud browser rents flat
+    per hour with a 1-minute minimum, owed with unknown
+    chat tokens, unchanged by batch lane, service tier
+    and data residency, and stacks with the container
+    fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1450,7 +1512,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the image generation fee, the OCR fee and the
     translation fee, the
     music fee, the dubbing fee, the sound effect fee
-    and the avatar fee. Returns 0.0 when tokens is unknown and no searches,
+    and the avatar fee and the browser fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1482,7 +1544,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + dubbing_cost(config, dubbing_minutes)
                  + sound_effect_cost(
                      config, sound_effect_minutes)
-                 + avatar_cost(config, avatar_minutes), 6)
+                 + avatar_cost(config, avatar_minutes)
+                 + browser_cost(config, browser_minutes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1582,7 +1645,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + dubbing_cost(config, dubbing_minutes)
                  + sound_effect_cost(
                      config, sound_effect_minutes)
-                 + avatar_cost(config, avatar_minutes), 6)
+                 + avatar_cost(config, avatar_minutes)
+                 + browser_cost(config, browser_minutes), 6)
 
 
 def month_spent(records, now=None):
@@ -1621,7 +1685,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           translation_characters=None,
           music_minutes=None, dubbing_minutes=None,
           sound_effect_minutes=None,
-          avatar_minutes=None):
+          avatar_minutes=None,
+          browser_minutes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1857,6 +1922,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     baseline and budget treatment as the search fees.
     The log records "avatar_minutes" and
     "avatar_cost_usd".
+    browser_minutes: minutes this task will hold a
+    hosted browser session, priced at
+    browser_price_per_hour_usd ($0.10 per hour by
+    default, 1-minute minimum) on top of the token
+    cost, with the same baseline and budget treatment
+    as the search fees. The log records
+    "browser_minutes", the billed minutes after the
+    minimum, and "browser_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -1988,6 +2061,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "avatar_minutes must be a "
+            "non-negative number"
+        )
+    if browser_minutes is not None and (
+        isinstance(browser_minutes, bool)
+        or not isinstance(browser_minutes, (int, float))
+        or browser_minutes < 0
+    ):
+        raise ValueError(
+            "browser_minutes must be a "
             "non-negative number"
         )
     if code_execution_minutes is not None and (
@@ -2233,7 +2315,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          dubbing_minutes=dubbing_minutes,
                          sound_effect_minutes=(
                              sound_effect_minutes),
-                         avatar_minutes=avatar_minutes)
+                         avatar_minutes=avatar_minutes,
+                         browser_minutes=browser_minutes)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2277,7 +2360,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          dubbing_minutes=dubbing_minutes,
                          sound_effect_minutes=(
                              sound_effect_minutes),
-                         avatar_minutes=avatar_minutes)
+                         avatar_minutes=avatar_minutes,
+                         browser_minutes=browser_minutes)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2444,6 +2528,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["avatar_minutes"] = avatar_minutes
         record["avatar_cost_usd"] = avatar_cost(
             config, avatar_minutes)
+    if browser_minutes is not None:
+        record["browser_minutes"] = browser_minutes
+        record["browser_billed_minutes"] = (
+            browser_billed_minutes(browser_minutes)
+        )
+        record["browser_cost_usd"] = browser_cost(
+            config, browser_minutes)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2493,7 +2584,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           translation_characters=None,
           music_minutes=None, dubbing_minutes=None,
           sound_effect_minutes=None,
-          avatar_minutes=None):
+          avatar_minutes=None,
+          browser_minutes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2654,6 +2746,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "avatar_minutes must be a "
             "non-negative number"
         )
+    if browser_minutes is not None and (
+        isinstance(browser_minutes, bool)
+        or not isinstance(browser_minutes, (int, float))
+        or browser_minutes < 0
+    ):
+        raise ValueError(
+            "browser_minutes must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -2790,7 +2891,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          dubbing_minutes=dubbing_minutes,
                          sound_effect_minutes=(
                              sound_effect_minutes),
-                         avatar_minutes=avatar_minutes)
+                         avatar_minutes=avatar_minutes,
+                         browser_minutes=browser_minutes)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3028,6 +3130,16 @@ def summarise(records):
         "avatar_cost_usd": round(sum(
             r.get("avatar_cost_usd", 0.0) for r in records
         ), 4),
+        "browser_minutes": round(sum(
+            r.get("browser_minutes", 0) for r in records
+        ), 6),
+        "browser_billed_minutes": round(sum(
+            r.get("browser_billed_minutes", 0)
+            for r in records
+        ), 6),
+        "browser_cost_usd": round(sum(
+            r.get("browser_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3079,7 +3191,8 @@ def cmd_route(args):
                        dubbing_minutes=args.dubbing_minutes,
                        sound_effect_minutes=(
                            args.sound_effect_minutes),
-                       avatar_minutes=args.avatar_minutes)
+                       avatar_minutes=args.avatar_minutes,
+                       browser_minutes=args.browser_minutes)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -3284,6 +3397,14 @@ def cmd_route(args):
             f"(${record['avatar_cost_usd']:.4f} in "
             "avatar video fees)"
         )
+    if record.get("browser_minutes"):
+        print(
+            "browser minutes: "
+            f"{record['browser_minutes']} "
+            f"({record['browser_billed_minutes']} billed, "
+            f"${record['browser_cost_usd']:.4f} in "
+            "browser session fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3302,7 +3423,8 @@ def cmd_route(args):
             or record.get("music_minutes")
             or record.get("dubbing_minutes")
             or record.get("sound_effect_minutes")
-            or record.get("avatar_minutes")):
+            or record.get("avatar_minutes")
+            or record.get("browser_minutes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -3371,7 +3493,8 @@ def cmd_route_batch(args):
                        dubbing_minutes=args.dubbing_minutes,
                        sound_effect_minutes=(
                            args.sound_effect_minutes),
-                       avatar_minutes=args.avatar_minutes)
+                       avatar_minutes=args.avatar_minutes,
+                       browser_minutes=args.browser_minutes)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -3591,6 +3714,14 @@ def cmd_stats(args):
             f"{summary['avatar_minutes']} "
             f"(${summary['avatar_cost_usd']:.4f} in "
             "avatar video fees)"
+        )
+    if summary.get("browser_minutes"):
+        print(
+            "browser minutes: "
+            f"{summary['browser_minutes']} "
+            f"({summary['browser_billed_minutes']} billed, "
+            f"${summary['browser_cost_usd']:.4f} in "
+            "browser session fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -3949,6 +4080,16 @@ def main(argv=None):
                               "tokens (avatar_price_per_"
                               "minute_usd, $0.99 per "
                               "minute by default)")
+    p_route.add_argument("--browser-minutes", type=float,
+                         default=None,
+                         help="Minutes this task will "
+                              "hold a hosted browser "
+                              "session, priced per hour "
+                              "with a 1-minute minimum "
+                              "on top of chat tokens "
+                              "(browser_price_per_hour_"
+                              "usd, $0.10 per hour by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -4152,6 +4293,14 @@ def main(argv=None):
                               "minute on top of chat "
                               "tokens ($0.99 per minute "
                               "by default)")
+    p_batch.add_argument("--browser-minutes", type=float,
+                         default=None,
+                         help="Minutes per task in a "
+                              "hosted browser session, "
+                              "priced per hour with a "
+                              "1-minute minimum on top "
+                              "of chat tokens ($0.10 "
+                              "per hour by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
