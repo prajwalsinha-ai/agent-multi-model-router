@@ -297,6 +297,18 @@ def default_config():
         # browser is free or runs on your own machine, or
         # 0.08 for a scale plan.
         "browser_price_per_hour_usd": 0.10,
+        # A live voice-agent call bills per minute of
+        # call time on its own platform, apart from the
+        # chat tokens, transcription or speech a task
+        # also pays for: Retell lists $0.07 to $0.31 per
+        # minute all in (voice infrastructure $0.055,
+        # billed per second, calls under 10 seconds with
+        # a greeting billing as 10), while Vapi charges
+        # $0.05 per minute hosting plus providers at cost
+        # (about $0.08 to $0.13 all in). Set to null or 0
+        # if calls are free or self-hosted, or 0.12 for
+        # a typical all-in lane with telephony.
+        "voice_call_price_per_minute_usd": 0.07,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -609,6 +621,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "browser_price_per_hour_usd must be a "
+            "non-negative number"
+        )
+    voice_call_price = config.get(
+        "voice_call_price_per_minute_usd", 0.07)
+    if voice_call_price is not None and (
+        isinstance(voice_call_price, bool)
+        or not isinstance(voice_call_price, (int, float))
+        or voice_call_price < 0
+    ):
+        raise ValueError(
+            "voice_call_price_per_minute_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1123,6 +1146,45 @@ def browser_cost(config, browser_minutes):
     return round(billed / 60 * price, 6)
 
 
+VOICE_CALL_MINIMUM_MINUTES = 1 / 6
+
+
+def voice_call_billed_minutes(voice_call_minutes):
+    """Minutes actually billed for one voice call.
+
+    Voice platforms bill per second, with a 10-second
+    minimum on a call that starts with a greeting, so
+    a 6-second hang-up costs the same call time as a
+    10-second one; no call bills nothing.
+    """
+    if not voice_call_minutes:
+        return 0
+    return round(
+        max(VOICE_CALL_MINIMUM_MINUTES, voice_call_minutes), 6)
+
+
+def voice_call_cost(config, voice_call_minutes):
+    """Per-minute fee for a live voice-agent call, in USD.
+
+    Missing price means the usual $0.07 per minute
+    (Retell lists $0.07 to $0.31 all in, Vapi $0.05
+    hosting plus providers at cost, about $0.08 to
+    $0.13 all in); null means calls carry no fee.
+    The 10-second minimum applies before the rate
+    (see voice_call_billed_minutes). It runs on its
+    own platform, so neither the batch lane, service
+    tier nor data residency changes the fee, apart
+    from the transcription and speech a task also
+    pays for.
+    """
+    price = config.get(
+        "voice_call_price_per_minute_usd", 0.07)
+    billed = voice_call_billed_minutes(voice_call_minutes)
+    if not billed or not price:
+        return 0.0
+    return round(billed * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1328,7 +1390,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                   music_minutes=None, dubbing_minutes=None,
           sound_effect_minutes=None,
           avatar_minutes=None,
-          browser_minutes=None):
+          browser_minutes=None,
+          voice_call_minutes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1493,6 +1556,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     chat tokens, unchanged by batch lane, service tier
     and data residency, and stacks with the container
     fee.
+    voice_call_minutes adds the per-minute voice call
+    fee (see voice_call_cost): a live voice-agent call
+    bills flat per minute with a 10-second minimum,
+    owed with unknown chat tokens, unchanged by batch
+    lane, service tier and data residency, and stacks
+    with the browser fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1512,7 +1581,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the image generation fee, the OCR fee and the
     translation fee, the
     music fee, the dubbing fee, the sound effect fee
-    and the avatar fee and the browser fee. Returns 0.0 when tokens is unknown and no searches,
+    and the avatar fee, the browser fee and the
+    voice call fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1545,7 +1615,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + sound_effect_cost(
                      config, sound_effect_minutes)
                  + avatar_cost(config, avatar_minutes)
-                 + browser_cost(config, browser_minutes), 6)
+                 + browser_cost(config, browser_minutes)
+                 + voice_call_cost(
+                     config, voice_call_minutes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1646,7 +1718,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + sound_effect_cost(
                      config, sound_effect_minutes)
                  + avatar_cost(config, avatar_minutes)
-                 + browser_cost(config, browser_minutes), 6)
+                 + browser_cost(config, browser_minutes)
+                 + voice_call_cost(
+                     config, voice_call_minutes), 6)
 
 
 def month_spent(records, now=None):
@@ -1686,7 +1760,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           music_minutes=None, dubbing_minutes=None,
           sound_effect_minutes=None,
           avatar_minutes=None,
-          browser_minutes=None):
+          browser_minutes=None,
+          voice_call_minutes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -1930,6 +2005,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     as the search fees. The log records
     "browser_minutes", the billed minutes after the
     minimum, and "browser_cost_usd".
+    voice_call_minutes: minutes this task will spend
+    on a live voice-agent call, priced at
+    voice_call_price_per_minute_usd ($0.07 per minute
+    by default, 10-second minimum) on top of the
+    token cost, with the same baseline and budget
+    treatment as the search fees. The log records
+    "voice_call_minutes", the billed minutes after
+    the minimum, and "voice_call_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2070,6 +2153,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "browser_minutes must be a "
+            "non-negative number"
+        )
+    if voice_call_minutes is not None and (
+        isinstance(voice_call_minutes, bool)
+        or not isinstance(voice_call_minutes, (int, float))
+        or voice_call_minutes < 0
+    ):
+        raise ValueError(
+            "voice_call_minutes must be a "
             "non-negative number"
         )
     if code_execution_minutes is not None and (
@@ -2316,7 +2408,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          sound_effect_minutes=(
                              sound_effect_minutes),
                          avatar_minutes=avatar_minutes,
-                         browser_minutes=browser_minutes)
+                         browser_minutes=browser_minutes,
+                         voice_call_minutes=voice_call_minutes)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2361,7 +2454,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          sound_effect_minutes=(
                              sound_effect_minutes),
                          avatar_minutes=avatar_minutes,
-                         browser_minutes=browser_minutes)
+                         browser_minutes=browser_minutes,
+                         voice_call_minutes=voice_call_minutes)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2535,6 +2629,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         )
         record["browser_cost_usd"] = browser_cost(
             config, browser_minutes)
+    if voice_call_minutes is not None:
+        record["voice_call_minutes"] = voice_call_minutes
+        record["voice_call_billed_minutes"] = (
+            voice_call_billed_minutes(voice_call_minutes)
+        )
+        record["voice_call_cost_usd"] = voice_call_cost(
+            config, voice_call_minutes)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2585,7 +2686,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           music_minutes=None, dubbing_minutes=None,
           sound_effect_minutes=None,
           avatar_minutes=None,
-          browser_minutes=None):
+          browser_minutes=None,
+          voice_call_minutes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2755,6 +2857,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "browser_minutes must be a "
             "non-negative number"
         )
+    if voice_call_minutes is not None and (
+        isinstance(voice_call_minutes, bool)
+        or not isinstance(voice_call_minutes, (int, float))
+        or voice_call_minutes < 0
+    ):
+        raise ValueError(
+            "voice_call_minutes must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -2892,7 +3003,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          sound_effect_minutes=(
                              sound_effect_minutes),
                          avatar_minutes=avatar_minutes,
-                         browser_minutes=browser_minutes)
+                         browser_minutes=browser_minutes,
+                         voice_call_minutes=voice_call_minutes)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3140,6 +3252,16 @@ def summarise(records):
         "browser_cost_usd": round(sum(
             r.get("browser_cost_usd", 0.0) for r in records
         ), 4),
+        "voice_call_minutes": round(sum(
+            r.get("voice_call_minutes", 0) for r in records
+        ), 6),
+        "voice_call_billed_minutes": round(sum(
+            r.get("voice_call_billed_minutes", 0)
+            for r in records
+        ), 6),
+        "voice_call_cost_usd": round(sum(
+            r.get("voice_call_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3192,7 +3314,8 @@ def cmd_route(args):
                        sound_effect_minutes=(
                            args.sound_effect_minutes),
                        avatar_minutes=args.avatar_minutes,
-                       browser_minutes=args.browser_minutes)
+                       browser_minutes=args.browser_minutes,
+                       voice_call_minutes=args.voice_call_minutes)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -3405,6 +3528,14 @@ def cmd_route(args):
             f"${record['browser_cost_usd']:.4f} in "
             "browser session fees)"
         )
+    if record.get("voice_call_minutes"):
+        print(
+            "voice call minutes: "
+            f"{record['voice_call_minutes']} "
+            f"({record['voice_call_billed_minutes']} billed, "
+            f"${record['voice_call_cost_usd']:.4f} in "
+            "voice call fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3424,7 +3555,8 @@ def cmd_route(args):
             or record.get("dubbing_minutes")
             or record.get("sound_effect_minutes")
             or record.get("avatar_minutes")
-            or record.get("browser_minutes")):
+            or record.get("browser_minutes")
+            or record.get("voice_call_minutes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -3494,7 +3626,8 @@ def cmd_route_batch(args):
                        sound_effect_minutes=(
                            args.sound_effect_minutes),
                        avatar_minutes=args.avatar_minutes,
-                       browser_minutes=args.browser_minutes)
+                       browser_minutes=args.browser_minutes,
+                       voice_call_minutes=args.voice_call_minutes)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -3722,6 +3855,14 @@ def cmd_stats(args):
             f"({summary['browser_billed_minutes']} billed, "
             f"${summary['browser_cost_usd']:.4f} in "
             "browser session fees)"
+        )
+    if summary.get("voice_call_minutes"):
+        print(
+            "voice call minutes: "
+            f"{summary['voice_call_minutes']} "
+            f"({summary['voice_call_billed_minutes']} billed, "
+            f"${summary['voice_call_cost_usd']:.4f} in "
+            "voice call fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -4090,6 +4231,16 @@ def main(argv=None):
                               "(browser_price_per_hour_"
                               "usd, $0.10 per hour by "
                               "default)")
+    p_route.add_argument("--voice-call-minutes", type=float,
+                         default=None,
+                         help="Minutes this task will "
+                              "spend on a live voice-"
+                              "agent call, priced per "
+                              "minute with a 10-second "
+                              "minimum on top of chat "
+                              "tokens (voice_call_price_"
+                              "per_minute_usd, $0.07 per "
+                              "minute by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -4301,6 +4452,14 @@ def main(argv=None):
                               "1-minute minimum on top "
                               "of chat tokens ($0.10 "
                               "per hour by default)")
+    p_batch.add_argument("--voice-call-minutes", type=float,
+                         default=None,
+                         help="Minutes per task on a "
+                              "live voice-agent call, "
+                              "priced per minute with a "
+                              "10-second minimum on top "
+                              "of chat tokens ($0.07 "
+                              "per minute by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
