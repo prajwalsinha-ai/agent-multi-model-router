@@ -512,6 +512,21 @@ estimated cost: $0.2415
 
 The rate is `sound_effect_price_per_minute_usd` in `router.json` (0.12 by default; set `null`/`0` if sound effects are free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline generates effects on the same model, so the saving still measures routing alone, and music and sound effect fees stack when a task scores a clip and adds foley. The log records `sound_effect_minutes` and `sound_effect_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals sound effect minutes and their fees.
 
+### Avatar video fees
+
+An avatar presenter bills per minute of finished video on its own engine, not by chat tokens and not by the generated clip seconds or speech a task also pays for: HeyGen lists $0.99 per minute for a standard photo or studio avatar, from $0.60 for its cheapest digital twin to $7.20 for the highest-fidelity engine, charged by the actual seconds generated. Count them with `--avatar-minutes` (fractions bill pro rata):
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --avatar-minutes 1
+```
+
+```text
+avatar minutes: 1.0 ($0.9900 in avatar video fees)
+estimated cost: $0.9915
+```
+
+The rate is `avatar_price_per_minute_usd` in `router.json` (0.99 by default; set 7.20 for a premium engine, or `null`/`0` if avatar video is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline renders the avatar on the same engine, so the saving still measures routing alone, and avatar and video fees stack when a task cuts generated clips into a presenter video. The log records `avatar_minutes` and `avatar_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals avatar minutes and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -695,7 +710,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-253 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+259 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
