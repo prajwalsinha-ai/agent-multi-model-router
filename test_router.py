@@ -4233,3 +4233,123 @@ def test_cli_avatar_minutes_batch_and_stats(tmp_path):
     assert summary["avatar_minutes"] == 2.0
     assert summary["avatar_cost_usd"] == 1.98
     assert router.summarise([])["avatar_minutes"] == 0
+
+
+def test_estimate_cost_browser_fee(config):
+    # Cheap at 2000 tokens is $0.0015; half an hour in
+    # a hosted browser at $0.10 per hour adds $0.05.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        browser_minutes=30) == 0.0515
+    # A session under a minute bills the 1-minute
+    # minimum: 1/60 hour at $0.10 is $0.001667.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        browser_minutes=0.5) == 0.003167
+    assert router.browser_billed_minutes(0) == 0
+    assert router.browser_billed_minutes(None) == 0
+    # A pricier plan can say so.
+    config["browser_price_per_hour_usd"] = 0.12
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        browser_minutes=30) == 0.0615
+    for free in (None, 0):
+        config["browser_price_per_hour_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            browser_minutes=30) == 0.0015
+    del config["browser_price_per_hour_usd"]
+    assert router.browser_cost(config, 60) == 0.10
+
+
+def test_browser_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        browser_minutes=30) == 0.05075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        browser_minutes=30) == 0.053
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        browser_minutes=30) == 0.05165
+    # Browser and code container fees stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, code_execution_minutes=20,
+        browser_minutes=30) == 0.0815
+
+
+def test_route_browser_minutes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), browser_minutes=30)
+    assert record["browser_minutes"] == 30
+    assert record["browser_billed_minutes"] == 30
+    assert record["browser_cost_usd"] == 0.05
+    assert record["estimated_cost_usd"] == 0.0515
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "browser_minutes" not in plain
+
+
+def test_browser_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("check the checkout page", 0, config,
+                          str(log), browser_minutes=60)
+    assert record["estimated_cost_usd"] == 0.10
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.05
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("check the checkout page", 0, config,
+                     str(log), browser_minutes=60)
+
+
+def test_browser_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "30", True):
+        with pytest.raises(ValueError,
+                           match="browser_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         browser_minutes=bad)
+        with pytest.raises(ValueError,
+                           match="browser_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               browser_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.10", True):
+        config["browser_price_per_hour_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="browser_price_per_hour"):
+            router.validate_config(config)
+
+
+def test_cli_browser_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--browser-minutes", "30",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "browser minutes: 30.0 " \
+        "(30.0 billed, $0.0500 in " \
+        "browser session fees)" in out.stdout
+    assert "estimated cost: $0.0515" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("check the checkout page\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--browser-minutes", "30",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "browser minutes: 60.0 " \
+        "(60.0 billed, $0.1000 in " \
+        "browser session fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["browser_minutes"] == 60.0
+    assert summary["browser_billed_minutes"] == 60.0
+    assert summary["browser_cost_usd"] == 0.10
+    assert router.summarise([])["browser_minutes"] == 0
