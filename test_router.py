@@ -4473,3 +4473,116 @@ def test_cli_voice_call_minutes_batch_and_stats(tmp_path):
     assert summary["voice_call_billed_minutes"] == 20.0
     assert summary["voice_call_cost_usd"] == 1.40
     assert router.summarise([])["voice_call_minutes"] == 0
+
+
+def test_estimate_cost_sms_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 100 SMS segments
+    # at $0.0083 per segment adds $0.83.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        sms_segments=100) == 0.8315
+    # Each segment bills, so one segment is one fee.
+    assert router.sms_cost(config, 1) == 0.0083
+    assert router.sms_cost(config, 0) == 0.0
+    assert router.sms_cost(config, None) == 0.0
+    # An all-in lane with the carrier fee can say so.
+    config["sms_price_per_segment_usd"] = 0.0125
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        sms_segments=100) == 1.2515
+    for free in (None, 0):
+        config["sms_price_per_segment_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            sms_segments=100) == 0.0015
+    del config["sms_price_per_segment_usd"]
+    assert router.sms_cost(config, 100) == 0.83
+
+
+def test_sms_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        sms_segments=100) == 0.83075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        sms_segments=100) == 0.833
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        sms_segments=100) == 0.83165
+    # SMS and voice call fees stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, voice_call_minutes=10,
+        sms_segments=100) == 1.5315
+
+
+def test_route_sms_segments_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), sms_segments=100)
+    assert record["sms_segments"] == 100
+    assert record["sms_cost_usd"] == 0.83
+    assert record["estimated_cost_usd"] == 0.8315
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "sms_segments" not in plain
+
+
+def test_sms_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("text the customer back", 0, config,
+                          str(log), sms_segments=100)
+    assert record["estimated_cost_usd"] == 0.83
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.50
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("text the customer back", 0, config,
+                     str(log), sms_segments=100)
+
+
+def test_sms_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "100", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="sms_segments"):
+            router.route("fix the typo", 2000, config, str(log),
+                         sms_segments=bad)
+        with pytest.raises(ValueError,
+                           match="sms_segments"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               sms_segments=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.0083", True):
+        config["sms_price_per_segment_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="sms_price_per_segment"):
+            router.validate_config(config)
+
+
+def test_cli_sms_segments_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--sms-segments", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "sms segments: 100 " \
+        "($0.8300 in SMS fees)" in out.stdout
+    assert "estimated cost: $0.8315" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("text the customer back\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--sms-segments", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "sms segments: 200 " \
+        "($1.6600 in SMS fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["sms_segments"] == 200
+    assert summary["sms_cost_usd"] == 1.66
+    assert router.summarise([])["sms_segments"] == 0
