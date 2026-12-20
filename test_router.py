@@ -4586,3 +4586,116 @@ def test_cli_sms_segments_batch_and_stats(tmp_path):
     assert summary["sms_segments"] == 200
     assert summary["sms_cost_usd"] == 1.66
     assert router.summarise([])["sms_segments"] == 0
+
+
+def test_estimate_cost_email_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 10,000 email
+    # recipients at $0.10 per 1,000 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        email_sends=10000) == 1.0015
+    # Sending bills per recipient, pro rata per 1,000.
+    assert router.email_cost(config, 1) == 0.0001
+    assert router.email_cost(config, 0) == 0.0
+    assert router.email_cost(config, None) == 0.0
+    # An Essentials-plan lane can say so.
+    config["email_price_per_1k_usd"] = 0.16
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        email_sends=10000) == 1.6015
+    for free in (None, 0):
+        config["email_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            email_sends=10000) == 0.0015
+    del config["email_price_per_1k_usd"]
+    assert router.email_cost(config, 10000) == 1.0
+
+
+def test_email_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        email_sends=10000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        email_sends=10000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        email_sends=10000) == 1.00165
+    # Email and SMS fees stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, sms_segments=100,
+        email_sends=10000) == 1.8315
+
+
+def test_route_email_sends_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), email_sends=10000)
+    assert record["email_sends"] == 10000
+    assert record["email_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "email_sends" not in plain
+
+
+def test_email_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("email the customer back", 0, config,
+                          str(log), email_sends=10000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.50
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("email the customer back", 0, config,
+                     str(log), email_sends=10000)
+
+
+def test_email_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "10000", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="email_sends"):
+            router.route("fix the typo", 2000, config, str(log),
+                         email_sends=bad)
+        with pytest.raises(ValueError,
+                           match="email_sends"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               email_sends=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.10", True):
+        config["email_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="email_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_email_sends_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--email-sends", "10000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "email sends: 10000 " \
+        "($1.0000 in email fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("email the customer back\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--email-sends", "10000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "email sends: 20000 " \
+        "($2.0000 in email fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["email_sends"] == 20000
+    assert summary["email_cost_usd"] == 2.0
+    assert router.summarise([])["email_sends"] == 0
