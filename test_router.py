@@ -4699,3 +4699,116 @@ def test_cli_email_sends_batch_and_stats(tmp_path):
     assert summary["email_sends"] == 20000
     assert summary["email_cost_usd"] == 2.0
     assert router.summarise([])["email_sends"] == 0
+
+
+def test_estimate_cost_whatsapp_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1,000 WhatsApp
+    # messages at $0.0034 each adds $3.40.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        whatsapp_messages=1000) == 3.4015
+    # Billing is per delivered message.
+    assert router.whatsapp_cost(config, 1) == 0.0034
+    assert router.whatsapp_cost(config, 0) == 0.0
+    assert router.whatsapp_cost(config, None) == 0.0
+    # A marketing lane can say so.
+    config["whatsapp_price_per_message_usd"] = 0.025
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        whatsapp_messages=1000) == 25.0015
+    for free in (None, 0):
+        config["whatsapp_price_per_message_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            whatsapp_messages=1000) == 0.0015
+    del config["whatsapp_price_per_message_usd"]
+    assert router.whatsapp_cost(config, 1000) == 3.4
+
+
+def test_whatsapp_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        whatsapp_messages=1000) == 3.40075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        whatsapp_messages=1000) == 3.403
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        whatsapp_messages=1000) == 3.40165
+    # WhatsApp and email fees stack.
+    assert router.estimate_cost(
+        "cheap", 2000, config, email_sends=10000,
+        whatsapp_messages=1000) == 4.4015
+
+
+def test_route_whatsapp_messages_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), whatsapp_messages=1000)
+    assert record["whatsapp_messages"] == 1000
+    assert record["whatsapp_cost_usd"] == 3.4
+    assert record["estimated_cost_usd"] == 3.4015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "whatsapp_messages" not in plain
+
+
+def test_whatsapp_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("message the customer back", 0, config,
+                          str(log), whatsapp_messages=1000)
+    assert record["estimated_cost_usd"] == 3.4
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 1.0
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("message the customer back", 0, config,
+                     str(log), whatsapp_messages=1000)
+
+
+def test_whatsapp_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "1000", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="whatsapp_messages"):
+            router.route("fix the typo", 2000, config, str(log),
+                         whatsapp_messages=bad)
+        with pytest.raises(ValueError,
+                           match="whatsapp_messages"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               whatsapp_messages=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.0034", True):
+        config["whatsapp_price_per_message_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="whatsapp_price_per_message"):
+            router.validate_config(config)
+
+
+def test_cli_whatsapp_messages_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--whatsapp-messages", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "whatsapp messages: 1000 " \
+        "($3.4000 in WhatsApp fees)" in out.stdout
+    assert "estimated cost: $3.4015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("message the customer back\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--whatsapp-messages", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "whatsapp messages: 2000 " \
+        "($6.8000 in WhatsApp fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["whatsapp_messages"] == 2000
+    assert summary["whatsapp_cost_usd"] == 6.8
+    assert router.summarise([])["whatsapp_messages"] == 0
