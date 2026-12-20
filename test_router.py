@@ -4812,3 +4812,117 @@ def test_cli_whatsapp_messages_batch_and_stats(tmp_path):
     assert summary["whatsapp_messages"] == 2000
     assert summary["whatsapp_cost_usd"] == 6.8
     assert router.summarise([])["whatsapp_messages"] == 0
+
+
+def test_estimate_cost_otp_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 100 successful
+    # verifications at $0.05 each adds $5.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        otp_verifications=100) == 5.0015
+    # Billing is per successful verification.
+    assert router.otp_cost(config, 1) == 0.05
+    assert router.otp_cost(config, 0) == 0.0
+    assert router.otp_cost(config, None) == 0.0
+    # A pricier verification lane can say so.
+    config["otp_price_per_verification_usd"] = 0.06084
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        otp_verifications=100) == 6.0855
+    for free in (None, 0):
+        config["otp_price_per_verification_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            otp_verifications=100) == 0.0015
+    del config["otp_price_per_verification_usd"]
+    assert router.otp_cost(config, 100) == 5.0
+
+
+def test_otp_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        otp_verifications=100) == 5.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        otp_verifications=100) == 5.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        otp_verifications=100) == 5.00165
+    # The verification fee stacks with the SMS channel
+    # fee for sending the codes.
+    assert router.estimate_cost(
+        "cheap", 2000, config, sms_segments=100,
+        otp_verifications=100) == 5.8315
+
+
+def test_route_otp_verifications_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), otp_verifications=100)
+    assert record["otp_verifications"] == 100
+    assert record["otp_cost_usd"] == 5.0
+    assert record["estimated_cost_usd"] == 5.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "otp_verifications" not in plain
+
+
+def test_otp_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("verify the new user", 0, config,
+                          str(log), otp_verifications=100)
+    assert record["estimated_cost_usd"] == 5.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 1.0
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("verify the new user", 0, config,
+                     str(log), otp_verifications=100)
+
+
+def test_otp_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "100", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="otp_verifications"):
+            router.route("fix the typo", 2000, config, str(log),
+                         otp_verifications=bad)
+        with pytest.raises(ValueError,
+                           match="otp_verifications"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               otp_verifications=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.05", True):
+        config["otp_price_per_verification_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="otp_price_per_verification"):
+            router.validate_config(config)
+
+
+def test_cli_otp_verifications_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--otp-verifications", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "otp verifications: 10 " \
+        "($0.5000 in OTP fees)" in out.stdout
+    assert "estimated cost: $0.5015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("verify the new user\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--otp-verifications", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "otp verifications: 20 " \
+        "($1.0000 in OTP fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["otp_verifications"] == 20
+    assert summary["otp_cost_usd"] == 1.0
+    assert router.summarise([])["otp_verifications"] == 0
