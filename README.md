@@ -572,6 +572,21 @@ estimated cost: $0.8315
 
 The rate is `sms_price_per_segment_usd` in `router.json` (0.0083 by default; set about 0.0125 for an all-in lane with the carrier fee, or `null`/`0` if texts are free or sent another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline sends the same texts, so the saving still measures routing alone, and SMS and voice call fees stack when a task calls a customer and then texts the summary. The log records `sms_segments` and `sms_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals SMS segments and their fees.
 
+### Email fees
+
+An agent that emails a customer pays per recipient on the sending platform, apart from the chat tokens driving it: Amazon SES lists $0.10 per 1,000 recipients a la carte and $0.16 on the Essentials plan new accounts start on, while Resend overage runs $0.90 per 1,000. Sending bills per recipient, so one message to three people is three sends. Count the recipients a task will send to with `--email-sends`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --email-sends 10000
+```
+
+```text
+email sends: 10000 ($1.0000 in email fees)
+estimated cost: $1.0015
+```
+
+The rate is `email_price_per_1k_usd` in `router.json` (0.10 by default; set 0.16 for an Essentials-plan lane, or `null`/`0` if email is free or sent another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline sends the same email, so the saving still measures routing alone, and email and SMS fees stack when a task emails a customer and then texts the summary. The log records `email_sends` and `email_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals email sends and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -755,7 +770,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-277 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+283 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
