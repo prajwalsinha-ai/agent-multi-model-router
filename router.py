@@ -327,6 +327,15 @@ def default_config():
         # Set to null or 0 if email is free or sent
         # another way.
         "email_price_per_1k_usd": 0.10,
+        # An agent that messages a customer on WhatsApp
+        # pays per delivered message, apart from the chat
+        # tokens it also pays for: Meta lists $0.0034 per
+        # utility, authentication or service message to
+        # North America and $0.025 per marketing message
+        # (rates vary by recipient country and category),
+        # so set 0.025 for a marketing lane. Set to null
+        # or 0 if WhatsApp is free or sent another way.
+        "whatsapp_price_per_message_usd": 0.0034,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -672,6 +681,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "email_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    whatsapp_price = config.get(
+        "whatsapp_price_per_message_usd", 0.0034)
+    if whatsapp_price is not None and (
+        isinstance(whatsapp_price, bool)
+        or not isinstance(whatsapp_price, (int, float))
+        or whatsapp_price < 0
+    ):
+        raise ValueError(
+            "whatsapp_price_per_message_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1262,6 +1282,26 @@ def email_cost(config, email_sends):
     return round(email_sends / 1000 * price, 6)
 
 
+def whatsapp_cost(config, whatsapp_messages):
+    """Per-message fee for WhatsApp messages, in USD.
+
+    Missing price means the usual $0.0034 per delivered
+    utility, authentication or service message to North
+    America (Meta lists $0.025 per marketing message,
+    and rates vary by recipient country and category);
+    null means WhatsApp carries no fee. Billing is per
+    delivered message, not per conversation as it used
+    to be, so each reply an agent sends bills. It runs
+    on the messaging platform, so neither the batch
+    lane, service tier nor data residency changes it.
+    """
+    price = config.get(
+        "whatsapp_price_per_message_usd", 0.0034)
+    if not whatsapp_messages or not price:
+        return 0.0
+    return round(whatsapp_messages * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1470,7 +1510,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           browser_minutes=None,
           voice_call_minutes=None,
           sms_segments=None,
-          email_sends=None):
+          email_sends=None,
+          whatsapp_messages=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1651,6 +1692,11 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     owed with unknown chat tokens, unchanged by batch
     lane, service tier and data residency, and stacks
     with the SMS fee.
+    whatsapp_messages adds the per-message WhatsApp fee
+    (see whatsapp_cost): each delivered message bills
+    flat, owed with unknown chat tokens, unchanged by
+    batch lane, service tier and data residency, and
+    stacks with the email fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1671,7 +1717,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     translation fee, the
     music fee, the dubbing fee, the sound effect fee
     and the avatar fee, the browser fee and the
-    voice call fee and the SMS fee. Returns 0.0 when tokens is unknown and no searches,
+    voice call fee, the SMS fee, the email fee and
+    the WhatsApp fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1708,7 +1755,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + voice_call_cost(
                      config, voice_call_minutes)
                  + sms_cost(config, sms_segments)
-                 + email_cost(config, email_sends), 6)
+                 + email_cost(config, email_sends)
+                 + whatsapp_cost(
+                     config, whatsapp_messages), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1813,7 +1862,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + voice_call_cost(
                      config, voice_call_minutes)
                  + sms_cost(config, sms_segments)
-                 + email_cost(config, email_sends), 6)
+                 + email_cost(config, email_sends)
+                 + whatsapp_cost(
+                     config, whatsapp_messages), 6)
 
 
 def month_spent(records, now=None):
@@ -1856,7 +1907,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           browser_minutes=None,
           voice_call_minutes=None,
           sms_segments=None,
-          email_sends=None):
+          email_sends=None,
+          whatsapp_messages=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2120,6 +2172,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     the same baseline and budget treatment as the
     search fees. The log records "email_sends" and
     "email_cost_usd".
+    whatsapp_messages: WhatsApp messages this task will
+    send, priced at whatsapp_price_per_message_usd
+    ($0.0034 per message by default) on top of the
+    token cost, with the same baseline and budget
+    treatment as the search fees. The log records
+    "whatsapp_messages" and "whatsapp_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2287,6 +2345,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "email_sends must be a "
+            "non-negative whole number"
+        )
+    if whatsapp_messages is not None and (
+        isinstance(whatsapp_messages, bool)
+        or not isinstance(whatsapp_messages, int)
+        or whatsapp_messages < 0
+    ):
+        raise ValueError(
+            "whatsapp_messages must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -2536,7 +2603,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          browser_minutes=browser_minutes,
                          voice_call_minutes=voice_call_minutes,
                          sms_segments=sms_segments,
-                         email_sends=email_sends)
+                         email_sends=email_sends,
+                         whatsapp_messages=(
+                             whatsapp_messages))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2584,7 +2653,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          browser_minutes=browser_minutes,
                          voice_call_minutes=voice_call_minutes,
                          sms_segments=sms_segments,
-                         email_sends=email_sends)
+                         email_sends=email_sends,
+                         whatsapp_messages=(
+                             whatsapp_messages))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2773,6 +2844,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["email_sends"] = email_sends
         record["email_cost_usd"] = email_cost(
             config, email_sends)
+    if whatsapp_messages is not None:
+        record["whatsapp_messages"] = whatsapp_messages
+        record["whatsapp_cost_usd"] = whatsapp_cost(
+            config, whatsapp_messages)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2826,7 +2901,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           browser_minutes=None,
           voice_call_minutes=None,
           sms_segments=None,
-          email_sends=None):
+          email_sends=None,
+          whatsapp_messages=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3023,6 +3099,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "email_sends must be a "
             "non-negative whole number"
         )
+    if whatsapp_messages is not None and (
+        isinstance(whatsapp_messages, bool)
+        or not isinstance(whatsapp_messages, int)
+        or whatsapp_messages < 0
+    ):
+        raise ValueError(
+            "whatsapp_messages must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3163,7 +3248,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          browser_minutes=browser_minutes,
                          voice_call_minutes=voice_call_minutes,
                          sms_segments=sms_segments,
-                         email_sends=email_sends)
+                         email_sends=email_sends,
+                         whatsapp_messages=(
+                             whatsapp_messages))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3433,6 +3520,12 @@ def summarise(records):
         "email_cost_usd": round(sum(
             r.get("email_cost_usd", 0.0) for r in records
         ), 4),
+        "whatsapp_messages": sum(
+            r.get("whatsapp_messages", 0) for r in records
+        ),
+        "whatsapp_cost_usd": round(sum(
+            r.get("whatsapp_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3488,7 +3581,9 @@ def cmd_route(args):
                        browser_minutes=args.browser_minutes,
                        voice_call_minutes=args.voice_call_minutes,
                        sms_segments=args.sms_segments,
-                       email_sends=args.email_sends)
+                       email_sends=args.email_sends,
+                       whatsapp_messages=(
+                           args.whatsapp_messages))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -3723,6 +3818,13 @@ def cmd_route(args):
             f"(${record['email_cost_usd']:.4f} in "
             "email fees)"
         )
+    if record.get("whatsapp_messages"):
+        print(
+            "whatsapp messages: "
+            f"{record['whatsapp_messages']} "
+            f"(${record['whatsapp_cost_usd']:.4f} in "
+            "WhatsApp fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3745,7 +3847,8 @@ def cmd_route(args):
             or record.get("browser_minutes")
             or record.get("voice_call_minutes")
             or record.get("sms_segments")
-            or record.get("email_sends")):
+            or record.get("email_sends")
+            or record.get("whatsapp_messages")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -3818,7 +3921,9 @@ def cmd_route_batch(args):
                        browser_minutes=args.browser_minutes,
                        voice_call_minutes=args.voice_call_minutes,
                        sms_segments=args.sms_segments,
-                       email_sends=args.email_sends)
+                       email_sends=args.email_sends,
+                       whatsapp_messages=(
+                           args.whatsapp_messages))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -4068,6 +4173,13 @@ def cmd_stats(args):
             f"{summary['email_sends']} "
             f"(${summary['email_cost_usd']:.4f} in "
             "email fees)"
+        )
+    if summary.get("whatsapp_messages"):
+        print(
+            "whatsapp messages: "
+            f"{summary['whatsapp_messages']} "
+            f"(${summary['whatsapp_cost_usd']:.4f} in "
+            "WhatsApp fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -4465,6 +4577,16 @@ def main(argv=None):
                               "(email_price_per_1k_"
                               "usd, $0.10 per 1,000 "
                               "by default)")
+    p_route.add_argument("--whatsapp-messages", type=int,
+                         default=None,
+                         help="WhatsApp messages this "
+                              "task will send, priced "
+                              "per delivered message "
+                              "on top of chat tokens "
+                              "(whatsapp_price_per_"
+                              "message_usd, $0.0034 "
+                              "per message by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -4698,6 +4820,14 @@ def main(argv=None):
                               "recipients on top of "
                               "chat tokens ($0.10 per "
                               "1,000 by default)")
+    p_batch.add_argument("--whatsapp-messages", type=int,
+                         default=None,
+                         help="WhatsApp messages per "
+                              "task, priced per "
+                              "delivered message on "
+                              "top of chat tokens "
+                              "($0.0034 per message "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
