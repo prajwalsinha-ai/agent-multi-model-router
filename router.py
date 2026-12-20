@@ -309,6 +309,15 @@ def default_config():
         # if calls are free or self-hosted, or 0.12 for
         # a typical all-in lane with telephony.
         "voice_call_price_per_minute_usd": 0.07,
+        # An agent that texts a customer pays per SMS
+        # segment on the messaging platform, apart from
+        # the chat tokens it also pays for: Twilio lists
+        # $0.0083 per 160-character segment in the US
+        # (70 characters once an emoji forces UCS-2),
+        # plus a carrier fee per segment, so set about
+        # 0.0125 for an all-in lane. Set to null or 0 if
+        # texts are free or sent another way.
+        "sms_price_per_segment_usd": 0.0083,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -632,6 +641,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "voice_call_price_per_minute_usd must be a "
+            "non-negative number"
+        )
+    sms_price = config.get(
+        "sms_price_per_segment_usd", 0.0083)
+    if sms_price is not None and (
+        isinstance(sms_price, bool)
+        or not isinstance(sms_price, (int, float))
+        or sms_price < 0
+    ):
+        raise ValueError(
+            "sms_price_per_segment_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1185,6 +1205,25 @@ def voice_call_cost(config, voice_call_minutes):
     return round(billed * price, 6)
 
 
+def sms_cost(config, sms_segments):
+    """Per-segment fee for SMS an agent sends, in USD.
+
+    Missing price means the usual $0.0083 per segment
+    (Twilio's US rate per 160-character segment, 70
+    characters in UCS-2, before the carrier fee each
+    segment also carries); null means texts carry no
+    fee. A long text is several segments and each one
+    bills, so the count is segments, not messages. It
+    runs on the messaging platform, so neither the
+    batch lane, service tier nor data residency
+    changes the fee.
+    """
+    price = config.get("sms_price_per_segment_usd", 0.0083)
+    if not sms_segments or not price:
+        return 0.0
+    return round(sms_segments * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1391,7 +1430,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           sound_effect_minutes=None,
           avatar_minutes=None,
           browser_minutes=None,
-          voice_call_minutes=None):
+          voice_call_minutes=None,
+          sms_segments=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1562,6 +1602,11 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     owed with unknown chat tokens, unchanged by batch
     lane, service tier and data residency, and stacks
     with the browser fee.
+    sms_segments adds the per-segment SMS fee (see
+    sms_cost): each 160-character segment bills flat,
+    owed with unknown chat tokens, unchanged by batch
+    lane, service tier and data residency, and stacks
+    with the voice call fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1582,7 +1627,7 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     translation fee, the
     music fee, the dubbing fee, the sound effect fee
     and the avatar fee, the browser fee and the
-    voice call fee. Returns 0.0 when tokens is unknown and no searches,
+    voice call fee and the SMS fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1617,7 +1662,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + avatar_cost(config, avatar_minutes)
                  + browser_cost(config, browser_minutes)
                  + voice_call_cost(
-                     config, voice_call_minutes), 6)
+                     config, voice_call_minutes)
+                 + sms_cost(config, sms_segments), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1720,7 +1766,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + avatar_cost(config, avatar_minutes)
                  + browser_cost(config, browser_minutes)
                  + voice_call_cost(
-                     config, voice_call_minutes), 6)
+                     config, voice_call_minutes)
+                 + sms_cost(config, sms_segments), 6)
 
 
 def month_spent(records, now=None):
@@ -1761,7 +1808,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           sound_effect_minutes=None,
           avatar_minutes=None,
           browser_minutes=None,
-          voice_call_minutes=None):
+          voice_call_minutes=None,
+          sms_segments=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2013,6 +2061,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     treatment as the search fees. The log records
     "voice_call_minutes", the billed minutes after
     the minimum, and "voice_call_cost_usd".
+    sms_segments: SMS segments this task will send,
+    priced at sms_price_per_segment_usd ($0.0083 per
+    segment by default) on top of the token cost,
+    with the same baseline and budget treatment as
+    the search fees. The log records "sms_segments"
+    and "sms_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2163,6 +2217,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         raise ValueError(
             "voice_call_minutes must be a "
             "non-negative number"
+        )
+    if sms_segments is not None and (
+        isinstance(sms_segments, bool)
+        or not isinstance(sms_segments, int)
+        or sms_segments < 0
+    ):
+        raise ValueError(
+            "sms_segments must be a "
+            "non-negative whole number"
         )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
@@ -2409,7 +2472,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                              sound_effect_minutes),
                          avatar_minutes=avatar_minutes,
                          browser_minutes=browser_minutes,
-                         voice_call_minutes=voice_call_minutes)
+                         voice_call_minutes=voice_call_minutes,
+                         sms_segments=sms_segments)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2455,7 +2519,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                              sound_effect_minutes),
                          avatar_minutes=avatar_minutes,
                          browser_minutes=browser_minutes,
-                         voice_call_minutes=voice_call_minutes)
+                         voice_call_minutes=voice_call_minutes,
+                         sms_segments=sms_segments)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2636,6 +2701,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         )
         record["voice_call_cost_usd"] = voice_call_cost(
             config, voice_call_minutes)
+    if sms_segments is not None:
+        record["sms_segments"] = sms_segments
+        record["sms_cost_usd"] = sms_cost(
+            config, sms_segments)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2687,7 +2756,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           sound_effect_minutes=None,
           avatar_minutes=None,
           browser_minutes=None,
-          voice_call_minutes=None):
+          voice_call_minutes=None,
+          sms_segments=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -2866,6 +2936,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "voice_call_minutes must be a "
             "non-negative number"
         )
+    if sms_segments is not None and (
+        isinstance(sms_segments, bool)
+        or not isinstance(sms_segments, int)
+        or sms_segments < 0
+    ):
+        raise ValueError(
+            "sms_segments must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3004,7 +3083,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                              sound_effect_minutes),
                          avatar_minutes=avatar_minutes,
                          browser_minutes=browser_minutes,
-                         voice_call_minutes=voice_call_minutes)
+                         voice_call_minutes=voice_call_minutes,
+                         sms_segments=sms_segments)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3262,6 +3342,12 @@ def summarise(records):
         "voice_call_cost_usd": round(sum(
             r.get("voice_call_cost_usd", 0.0) for r in records
         ), 4),
+        "sms_segments": sum(
+            r.get("sms_segments", 0) for r in records
+        ),
+        "sms_cost_usd": round(sum(
+            r.get("sms_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3315,7 +3401,8 @@ def cmd_route(args):
                            args.sound_effect_minutes),
                        avatar_minutes=args.avatar_minutes,
                        browser_minutes=args.browser_minutes,
-                       voice_call_minutes=args.voice_call_minutes)
+                       voice_call_minutes=args.voice_call_minutes,
+                       sms_segments=args.sms_segments)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -3536,6 +3623,13 @@ def cmd_route(args):
             f"${record['voice_call_cost_usd']:.4f} in "
             "voice call fees)"
         )
+    if record.get("sms_segments"):
+        print(
+            "sms segments: "
+            f"{record['sms_segments']} "
+            f"(${record['sms_cost_usd']:.4f} in "
+            "SMS fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3556,7 +3650,8 @@ def cmd_route(args):
             or record.get("sound_effect_minutes")
             or record.get("avatar_minutes")
             or record.get("browser_minutes")
-            or record.get("voice_call_minutes")):
+            or record.get("voice_call_minutes")
+            or record.get("sms_segments")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -3627,7 +3722,8 @@ def cmd_route_batch(args):
                            args.sound_effect_minutes),
                        avatar_minutes=args.avatar_minutes,
                        browser_minutes=args.browser_minutes,
-                       voice_call_minutes=args.voice_call_minutes)
+                       voice_call_minutes=args.voice_call_minutes,
+                       sms_segments=args.sms_segments)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -3863,6 +3959,13 @@ def cmd_stats(args):
             f"({summary['voice_call_billed_minutes']} billed, "
             f"${summary['voice_call_cost_usd']:.4f} in "
             "voice call fees)"
+        )
+    if summary.get("sms_segments"):
+        print(
+            "sms segments: "
+            f"{summary['sms_segments']} "
+            f"(${summary['sms_cost_usd']:.4f} in "
+            "SMS fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -4241,6 +4344,15 @@ def main(argv=None):
                               "tokens (voice_call_price_"
                               "per_minute_usd, $0.07 per "
                               "minute by default)")
+    p_route.add_argument("--sms-segments", type=int,
+                         default=None,
+                         help="SMS segments this task "
+                              "will send, priced per "
+                              "160-character segment on "
+                              "top of chat tokens "
+                              "(sms_price_per_segment_"
+                              "usd, $0.0083 per segment "
+                              "by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -4460,6 +4572,13 @@ def main(argv=None):
                               "10-second minimum on top "
                               "of chat tokens ($0.07 "
                               "per minute by default)")
+    p_batch.add_argument("--sms-segments", type=int,
+                         default=None,
+                         help="SMS segments per task, "
+                              "priced per 160-character "
+                              "segment on top of chat "
+                              "tokens ($0.0083 per "
+                              "segment by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
