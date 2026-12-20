@@ -602,6 +602,21 @@ estimated cost: $3.4015
 
 The rate is `whatsapp_price_per_message_usd` in `router.json` (0.0034 by default; set 0.025 for a marketing lane, or `null`/`0` if WhatsApp is free or sent another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline sends the same messages, so the saving still measures routing alone, and WhatsApp and email fees stack when a task messages a customer and then emails the receipt. The log records `whatsapp_messages` and `whatsapp_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals WhatsApp messages and their fees.
 
+### OTP verification fees
+
+An agent that verifies a user with a one-time code pays per successful verification, apart from the chat tokens driving it and on top of the channel fee for sending the code: Twilio Verify lists $0.05 per successful verification plus channel fees, so a US SMS verification also pays the $0.0083 segment fee, while failed or expired attempts pay no verification fee. The verification fee is usually bigger than the message carrying the code, so count the successful verifications a task will complete with `--otp-verifications`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --otp-verifications 100
+```
+
+```text
+otp verifications: 100 ($5.0000 in OTP fees)
+estimated cost: $5.0015
+```
+
+The rate is `otp_price_per_verification_usd` in `router.json` (0.05 by default; set your provider's per-success rate, or `null`/`0` if verification is free or done another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline verifies the same users, so the saving still measures routing alone, and OTP and SMS or WhatsApp fees stack when a task sends the codes and then verifies them. The log records `otp_verifications` and `otp_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals OTP verifications and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -785,7 +800,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-289 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+295 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
