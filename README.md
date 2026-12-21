@@ -647,6 +647,21 @@ estimated cost: $3.0015
 
 The rate is `identity_price_per_check_usd` in `router.json` (1.5 by default; set your provider's per-check rate, or `null`/`0` if identity checks are free or done another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline runs the same checks, so the saving still measures routing alone, and identity, OTP and geocoding fees stack when a task verifies who a user is, where they are, and that they hold the phone. The log records `identity_checks` and `identity_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals identity checks and their fees.
 
+### Signature envelope fees
+
+A contract agent that sends documents for e-signature pays per envelope sent, apart from the chat tokens driving it: DocuSign's Starter API plan is $50 a month for 40 envelopes, which is $1.25 each at full use, and an envelope counts when it is sent whether it is signed or not, while Dropbox Sign Essentials is $75 a month for 50 requests ($1.50 each). Count envelopes sent, not documents completed, with `--signature-envelopes`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --signature-envelopes 2
+```
+
+```text
+signature envelopes: 2 ($2.5000 in signature fees)
+estimated cost: $2.5015
+```
+
+The rate is `signature_price_per_envelope_usd` in `router.json` (1.25 by default; set your provider's per-envelope rate, or `null`/`0` if signing is free or done another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline sends the same envelopes, so the saving still measures routing alone, and signature and identity fees stack when a task verifies a signer and then sends them the contract. The log records `signature_envelopes` and `signature_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals signature envelopes and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -830,7 +845,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-307 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+313 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
