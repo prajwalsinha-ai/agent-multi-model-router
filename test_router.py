@@ -5039,3 +5039,116 @@ def test_cli_geocoding_requests_batch_and_stats(tmp_path):
     assert summary["geocoding_requests"] == 400
     assert summary["geocoding_cost_usd"] == 2.0
     assert router.summarise([])["geocoding_requests"] == 0
+
+
+def test_estimate_cost_identity_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 10 completed
+    # identity checks at $1.50 each adds $15.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        identity_checks=10) == 15.0015
+    assert router.identity_cost(config, 1) == 1.5
+    assert router.identity_cost(config, 0) == 0.0
+    assert router.identity_cost(config, None) == 0.0
+    # A cheaper identity lane can say so.
+    config["identity_price_per_check_usd"] = 0.5
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        identity_checks=10) == 5.0015
+    for free in (None, 0):
+        config["identity_price_per_check_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            identity_checks=10) == 0.0015
+    del config["identity_price_per_check_usd"]
+    assert router.identity_cost(config, 10) == 15.0
+
+
+def test_identity_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        identity_checks=10) == 15.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        identity_checks=10) == 15.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        identity_checks=10) == 15.00165
+    # The identity fee stacks with OTP and geocoding.
+    assert router.estimate_cost(
+        "cheap", 2000, config, otp_verifications=100,
+        geocoding_requests=200,
+        identity_checks=10) == 21.0015
+
+
+def test_route_identity_checks_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), identity_checks=10)
+    assert record["identity_checks"] == 10
+    assert record["identity_cost_usd"] == 15.0
+    assert record["estimated_cost_usd"] == 15.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "identity_checks" not in plain
+
+
+def test_identity_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("verify the new signups", 0, config,
+                          str(log), identity_checks=10)
+    assert record["estimated_cost_usd"] == 15.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("verify the new signups", 0, config,
+                     str(log), identity_checks=10)
+
+
+def test_identity_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "10", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="identity_checks"):
+            router.route("fix the typo", 2000, config, str(log),
+                         identity_checks=bad)
+        with pytest.raises(ValueError,
+                           match="identity_checks"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               identity_checks=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "1.5", True):
+        config["identity_price_per_check_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="identity_price_per_check"):
+            router.validate_config(config)
+
+
+def test_cli_identity_checks_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--identity-checks", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "identity checks: 2 " \
+        "($3.0000 in identity fees)" in out.stdout
+    assert "estimated cost: $3.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("verify the new signups\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--identity-checks", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "identity checks: 4 " \
+        "($6.0000 in identity fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["identity_checks"] == 4
+    assert summary["identity_cost_usd"] == 6.0
+    assert router.summarise([])["identity_checks"] == 0
