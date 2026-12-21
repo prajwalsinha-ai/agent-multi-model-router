@@ -345,6 +345,15 @@ def default_config():
         # no verification fee. Set to null or 0 if
         # verification is free or done another way.
         "otp_price_per_verification_usd": 0.05,
+        # An agent that turns addresses into coordinates
+        # (or back) pays per geocoding request, apart
+        # from the chat tokens driving it: Google Maps
+        # lists $5.00 per 1,000 Geocoding requests in
+        # the first paid band (10,000 free a month,
+        # cheaper at volume, empty results still bill).
+        # Set to null or 0 if geocoding is free or
+        # done another way.
+        "geocoding_price_per_1k_usd": 5.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -712,6 +721,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "otp_price_per_verification_usd must be a "
+            "non-negative number"
+        )
+    geocoding_price = config.get(
+        "geocoding_price_per_1k_usd", 5.0)
+    if geocoding_price is not None and (
+        isinstance(geocoding_price, bool)
+        or not isinstance(geocoding_price, (int, float))
+        or geocoding_price < 0
+    ):
+        raise ValueError(
+            "geocoding_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1344,6 +1364,26 @@ def otp_cost(config, otp_verifications):
     return round(otp_verifications * price, 6)
 
 
+def geocoding_cost(config, geocoding_requests):
+    """Per-request fee for geocoding, in USD.
+
+    Missing price means the usual $5.00 per 1,000
+    requests (Google Maps lists that for Geocoding
+    in the first paid band, after 10,000 free a
+    month and cheaper at volume, with empty results
+    still billing); null means geocoding carries no
+    fee. Forward and reverse lookups share the one
+    meter, so count both. It runs on the maps
+    platform, so neither the batch lane, service
+    tier nor data residency changes it.
+    """
+    price = config.get(
+        "geocoding_price_per_1k_usd", 5.0)
+    if not geocoding_requests or not price:
+        return 0.0
+    return round(geocoding_requests * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1554,7 +1594,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           sms_segments=None,
           email_sends=None,
           whatsapp_messages=None,
-          otp_verifications=None):
+          otp_verifications=None,
+          geocoding_requests=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1745,6 +1786,11 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     bills flat, owed with unknown chat tokens, unchanged
     by batch lane, service tier and data residency, and
     stacks with the SMS and WhatsApp channel fees.
+    geocoding_requests adds the per-request geocoding
+    fee (see geocoding_cost): each address lookup bills
+    flat per 1,000, owed with unknown chat tokens,
+    unchanged by batch lane, service tier and data
+    residency, and stacks with the OTP fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1766,7 +1812,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     music fee, the dubbing fee, the sound effect fee
     and the avatar fee, the browser fee and the
     voice call fee, the SMS fee, the email fee and
-    the WhatsApp fee and the OTP fee. Returns 0.0 when tokens is unknown and no searches,
+    the WhatsApp fee, the OTP fee and
+    the geocoding fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1807,7 +1854,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + whatsapp_cost(
                      config, whatsapp_messages)
                  + otp_cost(
-                     config, otp_verifications), 6)
+                     config, otp_verifications)
+                 + geocoding_cost(
+                     config, geocoding_requests), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -1916,7 +1965,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + whatsapp_cost(
                      config, whatsapp_messages)
                  + otp_cost(
-                     config, otp_verifications), 6)
+                     config, otp_verifications)
+                 + geocoding_cost(
+                     config, geocoding_requests), 6)
 
 
 def month_spent(records, now=None):
@@ -1961,7 +2012,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           sms_segments=None,
           email_sends=None,
           whatsapp_messages=None,
-          otp_verifications=None):
+          otp_verifications=None,
+          geocoding_requests=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2239,6 +2291,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     baseline and budget treatment as the search fees.
     The log records "otp_verifications" and
     "otp_cost_usd".
+    geocoding_requests: address lookups this task will
+    make, priced at geocoding_price_per_1k_usd ($5.00
+    per 1,000 by default) on top of the token cost,
+    with the same baseline and budget treatment as
+    the search fees. The log records
+    "geocoding_requests" and "geocoding_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2424,6 +2482,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "otp_verifications must be a "
+            "non-negative whole number"
+        )
+    if geocoding_requests is not None and (
+        isinstance(geocoding_requests, bool)
+        or not isinstance(geocoding_requests, int)
+        or geocoding_requests < 0
+    ):
+        raise ValueError(
+            "geocoding_requests must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -2677,7 +2744,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          whatsapp_messages=(
                              whatsapp_messages),
                          otp_verifications=(
-                             otp_verifications))
+                             otp_verifications),
+                         geocoding_requests=(
+                             geocoding_requests))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2729,7 +2798,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          whatsapp_messages=(
                              whatsapp_messages),
                          otp_verifications=(
-                             otp_verifications))
+                             otp_verifications),
+                         geocoding_requests=(
+                             geocoding_requests))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -2926,6 +2997,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["otp_verifications"] = otp_verifications
         record["otp_cost_usd"] = otp_cost(
             config, otp_verifications)
+    if geocoding_requests is not None:
+        record["geocoding_requests"] = geocoding_requests
+        record["geocoding_cost_usd"] = geocoding_cost(
+            config, geocoding_requests)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -2981,7 +3056,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           sms_segments=None,
           email_sends=None,
           whatsapp_messages=None,
-          otp_verifications=None):
+          otp_verifications=None,
+          geocoding_requests=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3196,6 +3272,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "otp_verifications must be a "
             "non-negative whole number"
         )
+    if geocoding_requests is not None and (
+        isinstance(geocoding_requests, bool)
+        or not isinstance(geocoding_requests, int)
+        or geocoding_requests < 0
+    ):
+        raise ValueError(
+            "geocoding_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3340,7 +3425,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          whatsapp_messages=(
                              whatsapp_messages),
                          otp_verifications=(
-                             otp_verifications))
+                             otp_verifications),
+                         geocoding_requests=(
+                             geocoding_requests))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3622,6 +3709,12 @@ def summarise(records):
         "otp_cost_usd": round(sum(
             r.get("otp_cost_usd", 0.0) for r in records
         ), 4),
+        "geocoding_requests": sum(
+            r.get("geocoding_requests", 0) for r in records
+        ),
+        "geocoding_cost_usd": round(sum(
+            r.get("geocoding_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3681,7 +3774,9 @@ def cmd_route(args):
                        whatsapp_messages=(
                            args.whatsapp_messages),
                        otp_verifications=(
-                           args.otp_verifications))
+                           args.otp_verifications),
+                       geocoding_requests=(
+                           args.geocoding_requests))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -3930,6 +4025,13 @@ def cmd_route(args):
             f"(${record['otp_cost_usd']:.4f} in "
             "OTP fees)"
         )
+    if record.get("geocoding_requests"):
+        print(
+            "geocoding requests: "
+            f"{record['geocoding_requests']} "
+            f"(${record['geocoding_cost_usd']:.4f} in "
+            "geocoding fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -3954,7 +4056,8 @@ def cmd_route(args):
             or record.get("sms_segments")
             or record.get("email_sends")
             or record.get("whatsapp_messages")
-            or record.get("otp_verifications")):
+            or record.get("otp_verifications")
+            or record.get("geocoding_requests")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4031,7 +4134,9 @@ def cmd_route_batch(args):
                        whatsapp_messages=(
                            args.whatsapp_messages),
                        otp_verifications=(
-                           args.otp_verifications))
+                           args.otp_verifications),
+                       geocoding_requests=(
+                           args.geocoding_requests))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -4295,6 +4400,13 @@ def cmd_stats(args):
             f"{summary['otp_verifications']} "
             f"(${summary['otp_cost_usd']:.4f} in "
             "OTP fees)"
+        )
+    if summary.get("geocoding_requests"):
+        print(
+            "geocoding requests: "
+            f"{summary['geocoding_requests']} "
+            f"(${summary['geocoding_cost_usd']:.4f} in "
+            "geocoding fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -4714,6 +4826,15 @@ def main(argv=None):
                               "verification_usd, $0.05 "
                               "per verification by "
                               "default)")
+    p_route.add_argument("--geocoding-requests", type=int,
+                         default=None,
+                         help="Geocoding requests this "
+                              "task will make, priced "
+                              "per 1,000 requests on "
+                              "top of chat tokens "
+                              "(geocoding_price_per_"
+                              "1k_usd, $5.00 per 1,000 "
+                              "by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -4964,6 +5085,13 @@ def main(argv=None):
                               "chat tokens and channel "
                               "fees ($0.05 per "
                               "verification by default)")
+    p_batch.add_argument("--geocoding-requests", type=int,
+                         default=None,
+                         help="Geocoding requests per "
+                              "task, priced per 1,000 "
+                              "requests on top of chat "
+                              "tokens ($5.00 per 1,000 "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
