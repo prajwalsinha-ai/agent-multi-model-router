@@ -5152,3 +5152,115 @@ def test_cli_identity_checks_batch_and_stats(tmp_path):
     assert summary["identity_checks"] == 4
     assert summary["identity_cost_usd"] == 6.0
     assert router.summarise([])["identity_checks"] == 0
+
+
+def test_estimate_cost_signature_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 10 signature
+    # envelopes at $1.25 each adds $12.50.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        signature_envelopes=10) == 12.5015
+    assert router.signature_cost(config, 1) == 1.25
+    assert router.signature_cost(config, 0) == 0.0
+    assert router.signature_cost(config, None) == 0.0
+    # A cheaper signature lane can say so.
+    config["signature_price_per_envelope_usd"] = 0.5
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        signature_envelopes=10) == 5.0015
+    for free in (None, 0):
+        config["signature_price_per_envelope_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            signature_envelopes=10) == 0.0015
+    del config["signature_price_per_envelope_usd"]
+    assert router.signature_cost(config, 10) == 12.5
+
+
+def test_signature_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        signature_envelopes=10) == 12.50075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        signature_envelopes=10) == 12.503
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        signature_envelopes=10) == 12.50165
+    # The signature fee stacks with identity checks.
+    assert router.estimate_cost(
+        "cheap", 2000, config, identity_checks=10,
+        signature_envelopes=10) == 27.5015
+
+
+def test_route_signature_envelopes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), signature_envelopes=10)
+    assert record["signature_envelopes"] == 10
+    assert record["signature_cost_usd"] == 12.5
+    assert record["estimated_cost_usd"] == 12.5015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "signature_envelopes" not in plain
+
+
+def test_signature_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("send the contracts out", 0, config,
+                          str(log), signature_envelopes=10)
+    assert record["estimated_cost_usd"] == 12.5
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("send the contracts out", 0, config,
+                     str(log), signature_envelopes=10)
+
+
+def test_signature_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "10", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="signature_envelopes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         signature_envelopes=bad)
+        with pytest.raises(ValueError,
+                           match="signature_envelopes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               signature_envelopes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "1.25", True):
+        config["signature_price_per_envelope_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="signature_price_per_envelope"):
+            router.validate_config(config)
+
+
+def test_cli_signature_envelopes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--signature-envelopes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "signature envelopes: 2 " \
+        "($2.5000 in signature fees)" in out.stdout
+    assert "estimated cost: $2.5015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("send the contracts out\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--signature-envelopes", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "signature envelopes: 4 " \
+        "($5.0000 in signature fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["signature_envelopes"] == 4
+    assert summary["signature_cost_usd"] == 5.0
+    assert router.summarise([])["signature_envelopes"] == 0
