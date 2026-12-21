@@ -363,6 +363,15 @@ def default_config():
         # session does not). Set to null or 0 if identity
         # checks are free or done another way.
         "identity_price_per_check_usd": 1.5,
+        # A contract agent that sends documents for
+        # e-signature pays per envelope sent, apart from
+        # chat tokens: DocuSign's Starter API plan is
+        # $50 a month for 40 envelopes ($1.25 each at
+        # full use, an envelope counts when sent whether
+        # it is signed or not), Dropbox Sign Essentials
+        # $75 for 50 requests ($1.50 each). Set to null
+        # or 0 if signing is free or done another way.
+        "signature_price_per_envelope_usd": 1.25,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -752,6 +761,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "identity_price_per_check_usd must be a "
+            "non-negative number"
+        )
+    signature_price = config.get(
+        "signature_price_per_envelope_usd", 1.25)
+    if signature_price is not None and (
+        isinstance(signature_price, bool)
+        or not isinstance(signature_price, (int, float))
+        or signature_price < 0
+    ):
+        raise ValueError(
+            "signature_price_per_envelope_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1423,6 +1443,26 @@ def identity_cost(config, identity_checks):
     return round(identity_checks * price, 6)
 
 
+def signature_cost(config, signature_envelopes):
+    """Per-envelope fee for e-signature, in USD.
+
+    Missing price means the usual $1.25 per envelope
+    sent (DocuSign's Starter API plan is $50 a month
+    for 40 envelopes, and an envelope counts when it
+    is sent whether it is signed or not; Dropbox Sign
+    Essentials works out at $1.50 a request); null
+    means signature envelopes carry no fee. Count
+    envelopes sent, not documents completed. It runs
+    on the signature platform, so neither the batch
+    lane, service tier nor data residency changes it.
+    """
+    price = config.get(
+        "signature_price_per_envelope_usd", 1.25)
+    if not signature_envelopes or not price:
+        return 0.0
+    return round(signature_envelopes * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1635,7 +1675,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           whatsapp_messages=None,
           otp_verifications=None,
           geocoding_requests=None,
-          identity_checks=None):
+          identity_checks=None,
+          signature_envelopes=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1837,6 +1878,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     tokens, unchanged by batch lane, service tier and
     data residency, and stacks with the OTP and
     geocoding fees.
+    signature_envelopes adds the per-envelope
+    e-signature fee (see signature_cost): each
+    envelope sent bills flat whether it is signed or
+    not, owed with unknown chat tokens, unchanged by
+    batch lane, service tier and data residency, and
+    stacks with the identity fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1859,7 +1906,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     and the avatar fee, the browser fee and the
     voice call fee, the SMS fee, the email fee and
     the WhatsApp fee, the OTP fee and
-    the geocoding fee and the identity fee. Returns 0.0 when tokens is unknown and no searches,
+    the geocoding fee, the identity fee and the
+    signature fee. Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1904,7 +1952,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + geocoding_cost(
                      config, geocoding_requests)
                  + identity_cost(
-                     config, identity_checks), 6)
+                     config, identity_checks)
+                 + signature_cost(
+                     config, signature_envelopes), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2017,7 +2067,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + geocoding_cost(
                      config, geocoding_requests)
                  + identity_cost(
-                     config, identity_checks), 6)
+                     config, identity_checks)
+                 + signature_cost(
+                     config, signature_envelopes), 6)
 
 
 def month_spent(records, now=None):
@@ -2064,7 +2116,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           whatsapp_messages=None,
           otp_verifications=None,
           geocoding_requests=None,
-          identity_checks=None):
+          identity_checks=None,
+          signature_envelopes=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2355,6 +2408,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     the same baseline and budget treatment as the
     search fees. The log records "identity_checks"
     and "identity_cost_usd".
+    signature_envelopes: e-signature envelopes this
+    task will send, priced at
+    signature_price_per_envelope_usd ($1.25 per
+    envelope sent by default) on top of the token
+    cost, with the same baseline and budget treatment
+    as the search fees. The log records
+    "signature_envelopes" and "signature_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2558,6 +2618,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "identity_checks must be a "
+            "non-negative whole number"
+        )
+    if signature_envelopes is not None and (
+        isinstance(signature_envelopes, bool)
+        or not isinstance(signature_envelopes, int)
+        or signature_envelopes < 0
+    ):
+        raise ValueError(
+            "signature_envelopes must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -2815,7 +2884,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          geocoding_requests=(
                              geocoding_requests),
                          identity_checks=(
-                             identity_checks))
+                             identity_checks),
+                         signature_envelopes=(
+                             signature_envelopes))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2871,7 +2942,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          geocoding_requests=(
                              geocoding_requests),
                          identity_checks=(
-                             identity_checks))
+                             identity_checks),
+                         signature_envelopes=(
+                             signature_envelopes))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3076,6 +3149,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["identity_checks"] = identity_checks
         record["identity_cost_usd"] = identity_cost(
             config, identity_checks)
+    if signature_envelopes is not None:
+        record["signature_envelopes"] = signature_envelopes
+        record["signature_cost_usd"] = signature_cost(
+            config, signature_envelopes)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3133,7 +3210,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           whatsapp_messages=None,
           otp_verifications=None,
           geocoding_requests=None,
-          identity_checks=None):
+          identity_checks=None,
+          signature_envelopes=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3366,6 +3444,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "identity_checks must be a "
             "non-negative whole number"
         )
+    if signature_envelopes is not None and (
+        isinstance(signature_envelopes, bool)
+        or not isinstance(signature_envelopes, int)
+        or signature_envelopes < 0
+    ):
+        raise ValueError(
+            "signature_envelopes must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3514,7 +3601,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          geocoding_requests=(
                              geocoding_requests),
                          identity_checks=(
-                             identity_checks))
+                             identity_checks),
+                         signature_envelopes=(
+                             signature_envelopes))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3808,6 +3897,12 @@ def summarise(records):
         "identity_cost_usd": round(sum(
             r.get("identity_cost_usd", 0.0) for r in records
         ), 4),
+        "signature_envelopes": sum(
+            r.get("signature_envelopes", 0) for r in records
+        ),
+        "signature_cost_usd": round(sum(
+            r.get("signature_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3871,7 +3966,9 @@ def cmd_route(args):
                        geocoding_requests=(
                            args.geocoding_requests),
                        identity_checks=(
-                           args.identity_checks))
+                           args.identity_checks),
+                       signature_envelopes=(
+                           args.signature_envelopes))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4134,6 +4231,13 @@ def cmd_route(args):
             f"(${record['identity_cost_usd']:.4f} in "
             "identity fees)"
         )
+    if record.get("signature_envelopes"):
+        print(
+            "signature envelopes: "
+            f"{record['signature_envelopes']} "
+            f"(${record['signature_cost_usd']:.4f} in "
+            "signature fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4160,7 +4264,8 @@ def cmd_route(args):
             or record.get("whatsapp_messages")
             or record.get("otp_verifications")
             or record.get("geocoding_requests")
-            or record.get("identity_checks")):
+            or record.get("identity_checks")
+            or record.get("signature_envelopes")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4241,7 +4346,9 @@ def cmd_route_batch(args):
                        geocoding_requests=(
                            args.geocoding_requests),
                        identity_checks=(
-                           args.identity_checks))
+                           args.identity_checks),
+                       signature_envelopes=(
+                           args.signature_envelopes))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -4519,6 +4626,13 @@ def cmd_stats(args):
             f"{summary['identity_checks']} "
             f"(${summary['identity_cost_usd']:.4f} in "
             "identity fees)"
+        )
+    if summary.get("signature_envelopes"):
+        print(
+            "signature envelopes: "
+            f"{summary['signature_envelopes']} "
+            f"(${summary['signature_cost_usd']:.4f} in "
+            "signature fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -4957,6 +5071,16 @@ def main(argv=None):
                               "(identity_price_per_"
                               "check_usd, $1.50 per "
                               "check by default)")
+    p_route.add_argument("--signature-envelopes", type=int,
+                         default=None,
+                         help="E-signature envelopes "
+                              "this task will send, "
+                              "priced per envelope "
+                              "sent on top of chat "
+                              "tokens "
+                              "(signature_price_per_"
+                              "envelope_usd, $1.25 per "
+                              "envelope by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -5222,6 +5346,13 @@ def main(argv=None):
                               "top of chat tokens "
                               "($1.50 per check by "
                               "default)")
+    p_batch.add_argument("--signature-envelopes", type=int,
+                         default=None,
+                         help="E-signature envelopes "
+                              "per task, priced per "
+                              "envelope sent on top of "
+                              "chat tokens ($1.25 per "
+                              "envelope by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
