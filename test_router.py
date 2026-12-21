@@ -5264,3 +5264,115 @@ def test_cli_signature_envelopes_batch_and_stats(tmp_path):
     assert summary["signature_envelopes"] == 4
     assert summary["signature_cost_usd"] == 5.0
     assert router.summarise([])["signature_envelopes"] == 0
+
+
+def test_estimate_cost_shipping_label_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 10 shipping
+    # labels at $0.08 each adds $0.80.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        shipping_labels=10) == 0.8015
+    assert router.shipping_label_cost(config, 1) == 0.08
+    assert router.shipping_label_cost(config, 0) == 0.0
+    assert router.shipping_label_cost(config, None) == 0.0
+    # A cheaper shipping lane can say so.
+    config["shipping_label_price_per_label_usd"] = 0.05
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        shipping_labels=10) == 0.5015
+    for free in (None, 0):
+        config["shipping_label_price_per_label_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            shipping_labels=10) == 0.0015
+    del config["shipping_label_price_per_label_usd"]
+    assert router.shipping_label_cost(config, 10) == 0.8
+
+
+def test_shipping_label_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        shipping_labels=10) == 0.80075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        shipping_labels=10) == 0.803
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        shipping_labels=10) == 0.80165
+    # The shipping label fee stacks with signature envelopes.
+    assert router.estimate_cost(
+        "cheap", 2000, config, signature_envelopes=10,
+        shipping_labels=10) == 13.3015
+
+
+def test_route_shipping_labels_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), shipping_labels=10)
+    assert record["shipping_labels"] == 10
+    assert record["shipping_label_cost_usd"] == 0.8
+    assert record["estimated_cost_usd"] == 0.8015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "shipping_labels" not in plain
+
+
+def test_shipping_label_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("post the parcels out", 0, config,
+                          str(log), shipping_labels=10)
+    assert record["estimated_cost_usd"] == 0.8
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("post the parcels out", 0, config,
+                     str(log), shipping_labels=10)
+
+
+def test_shipping_label_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "10", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="shipping_labels"):
+            router.route("fix the typo", 2000, config, str(log),
+                         shipping_labels=bad)
+        with pytest.raises(ValueError,
+                           match="shipping_labels"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               shipping_labels=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.08", True):
+        config["shipping_label_price_per_label_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="shipping_label_price_per_label"):
+            router.validate_config(config)
+
+
+def test_cli_shipping_labels_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--shipping-labels", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "shipping labels: 10 " \
+        "($0.8000 in shipping label fees)" in out.stdout
+    assert "estimated cost: $0.8015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("post the parcels out\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--shipping-labels", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "shipping labels: 20 " \
+        "($1.6000 in shipping label fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["shipping_labels"] == 20
+    assert summary["shipping_label_cost_usd"] == 1.6
+    assert router.summarise([])["shipping_labels"] == 0
