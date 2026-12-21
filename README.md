@@ -662,6 +662,21 @@ estimated cost: $2.5015
 
 The rate is `signature_price_per_envelope_usd` in `router.json` (1.25 by default; set your provider's per-envelope rate, or `null`/`0` if signing is free or done another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline sends the same envelopes, so the saving still measures routing alone, and signature and identity fees stack when a task verifies a signer and then sends them the contract. The log records `signature_envelopes` and `signature_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals signature envelopes and their fees.
 
+### Shipping label fees
+
+A fulfilment agent that buys postage through a shipping API pays a platform fee per label, apart from the chat tokens driving it and apart from the postage itself: EasyPost charges $0.08 a label after 3,000 free wallet labels a month (and on bring-your-own-carrier accounts), while Shippo charges $0.07 a label after 30 free. Count labels bought, not parcels delivered, with `--shipping-labels`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --shipping-labels 10
+```
+
+```text
+shipping labels: 10 ($0.8000 in shipping label fees)
+estimated cost: $0.8015
+```
+
+The rate is `shipping_label_price_per_label_usd` in `router.json` (0.08 by default; set your provider's per-label rate, or `null`/`0` if labels are free or bought another way; if you are still inside a free allowance, set it to `0` until you pass it). This is the platform fee only, so add the postage itself separately if you need the full parcel cost. Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline buys the same labels, so the saving still measures routing alone, and shipping label and signature fees stack when a task sends a contract and then posts the signed copy. The log records `shipping_labels` and `shipping_label_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals shipping labels and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -845,7 +860,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-313 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+319 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
