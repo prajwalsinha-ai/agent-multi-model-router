@@ -372,6 +372,15 @@ def default_config():
         # $75 for 50 requests ($1.50 each). Set to null
         # or 0 if signing is free or done another way.
         "signature_price_per_envelope_usd": 1.25,
+        # A fulfilment agent that buys postage through a
+        # shipping API pays a platform fee per label,
+        # apart from chat tokens and apart from the
+        # postage itself: EasyPost charges $0.08 a label
+        # after 3,000 free wallet labels a month (and on
+        # bring-your-own-carrier accounts), Shippo $0.07
+        # after 30 free. Set to null or 0 if labels are
+        # free or bought another way.
+        "shipping_label_price_per_label_usd": 0.08,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -772,6 +781,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "signature_price_per_envelope_usd must be a "
+            "non-negative number"
+        )
+    shipping_label_price = config.get(
+        "shipping_label_price_per_label_usd", 0.08)
+    if shipping_label_price is not None and (
+        isinstance(shipping_label_price, bool)
+        or not isinstance(shipping_label_price, (int, float))
+        or shipping_label_price < 0
+    ):
+        raise ValueError(
+            "shipping_label_price_per_label_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1463,6 +1483,26 @@ def signature_cost(config, signature_envelopes):
     return round(signature_envelopes * price, 6)
 
 
+def shipping_label_cost(config, shipping_labels):
+    """Per-label platform fee for shipping labels, in USD.
+
+    Missing price means the usual $0.08 per label
+    (EasyPost charges $0.08 a label after 3,000 free
+    wallet labels a month, and on bring-your-own-carrier
+    accounts; Shippo $0.07 after 30 free); null means
+    shipping labels carry no fee. This is the platform
+    fee only, not the postage on the label. Count
+    labels bought. It runs on the shipping platform,
+    so neither the batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "shipping_label_price_per_label_usd", 0.08)
+    if not shipping_labels or not price:
+        return 0.0
+    return round(shipping_labels * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1676,7 +1716,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           otp_verifications=None,
           geocoding_requests=None,
           identity_checks=None,
-          signature_envelopes=None):
+          signature_envelopes=None,
+          shipping_labels=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1884,6 +1925,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     not, owed with unknown chat tokens, unchanged by
     batch lane, service tier and data residency, and
     stacks with the identity fee.
+    shipping_labels adds the per-label shipping
+    platform fee (see shipping_label_cost): each label
+    bought bills flat apart from its postage, owed
+    with unknown chat tokens, unchanged by batch lane,
+    service tier and data residency, and stacks with
+    the signature fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1907,7 +1954,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     voice call fee, the SMS fee, the email fee and
     the WhatsApp fee, the OTP fee and
     the geocoding fee, the identity fee and the
-    signature fee. Returns 0.0 when tokens is unknown and no searches,
+    signature fee and the shipping label fee.
+    Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
     if not tokens:
@@ -1954,7 +2002,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + identity_cost(
                      config, identity_checks)
                  + signature_cost(
-                     config, signature_envelopes), 6)
+                     config, signature_envelopes)
+                 + shipping_label_cost(
+                     config, shipping_labels), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2069,7 +2119,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + identity_cost(
                      config, identity_checks)
                  + signature_cost(
-                     config, signature_envelopes), 6)
+                     config, signature_envelopes)
+                 + shipping_label_cost(
+                     config, shipping_labels), 6)
 
 
 def month_spent(records, now=None):
@@ -2117,7 +2169,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           otp_verifications=None,
           geocoding_requests=None,
           identity_checks=None,
-          signature_envelopes=None):
+          signature_envelopes=None,
+          shipping_labels=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2415,6 +2468,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cost, with the same baseline and budget treatment
     as the search fees. The log records
     "signature_envelopes" and "signature_cost_usd".
+    shipping_labels: shipping labels this task will
+    buy, priced at
+    shipping_label_price_per_label_usd ($0.08 per
+    label by default, postage itself not included) on
+    top of the token cost, with the same baseline and
+    budget treatment as the search fees. The log
+    records "shipping_labels" and
+    "shipping_label_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2627,6 +2688,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "signature_envelopes must be a "
+            "non-negative whole number"
+        )
+    if shipping_labels is not None and (
+        isinstance(shipping_labels, bool)
+        or not isinstance(shipping_labels, int)
+        or shipping_labels < 0
+    ):
+        raise ValueError(
+            "shipping_labels must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -2886,7 +2956,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          identity_checks=(
                              identity_checks),
                          signature_envelopes=(
-                             signature_envelopes))
+                             signature_envelopes),
+                         shipping_labels=(
+                             shipping_labels))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -2944,7 +3016,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          identity_checks=(
                              identity_checks),
                          signature_envelopes=(
-                             signature_envelopes))
+                             signature_envelopes),
+                         shipping_labels=(
+                             shipping_labels))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3153,6 +3227,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["signature_envelopes"] = signature_envelopes
         record["signature_cost_usd"] = signature_cost(
             config, signature_envelopes)
+    if shipping_labels is not None:
+        record["shipping_labels"] = shipping_labels
+        record["shipping_label_cost_usd"] = shipping_label_cost(
+            config, shipping_labels)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3211,7 +3289,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           otp_verifications=None,
           geocoding_requests=None,
           identity_checks=None,
-          signature_envelopes=None):
+          signature_envelopes=None,
+          shipping_labels=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3453,6 +3532,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "signature_envelopes must be a "
             "non-negative whole number"
         )
+    if shipping_labels is not None and (
+        isinstance(shipping_labels, bool)
+        or not isinstance(shipping_labels, int)
+        or shipping_labels < 0
+    ):
+        raise ValueError(
+            "shipping_labels must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3603,7 +3691,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          identity_checks=(
                              identity_checks),
                          signature_envelopes=(
-                             signature_envelopes))
+                             signature_envelopes),
+                         shipping_labels=(
+                             shipping_labels))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3903,6 +3993,12 @@ def summarise(records):
         "signature_cost_usd": round(sum(
             r.get("signature_cost_usd", 0.0) for r in records
         ), 4),
+        "shipping_labels": sum(
+            r.get("shipping_labels", 0) for r in records
+        ),
+        "shipping_label_cost_usd": round(sum(
+            r.get("shipping_label_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -3968,7 +4064,9 @@ def cmd_route(args):
                        identity_checks=(
                            args.identity_checks),
                        signature_envelopes=(
-                           args.signature_envelopes))
+                           args.signature_envelopes),
+                       shipping_labels=(
+                           args.shipping_labels))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4238,6 +4336,13 @@ def cmd_route(args):
             f"(${record['signature_cost_usd']:.4f} in "
             "signature fees)"
         )
+    if record.get("shipping_labels"):
+        print(
+            "shipping labels: "
+            f"{record['shipping_labels']} "
+            f"(${record['shipping_label_cost_usd']:.4f} in "
+            "shipping label fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4265,7 +4370,8 @@ def cmd_route(args):
             or record.get("otp_verifications")
             or record.get("geocoding_requests")
             or record.get("identity_checks")
-            or record.get("signature_envelopes")):
+            or record.get("signature_envelopes")
+            or record.get("shipping_labels")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4348,7 +4454,9 @@ def cmd_route_batch(args):
                        identity_checks=(
                            args.identity_checks),
                        signature_envelopes=(
-                           args.signature_envelopes))
+                           args.signature_envelopes),
+                       shipping_labels=(
+                           args.shipping_labels))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -4633,6 +4741,13 @@ def cmd_stats(args):
             f"{summary['signature_envelopes']} "
             f"(${summary['signature_cost_usd']:.4f} in "
             "signature fees)"
+        )
+    if summary.get("shipping_labels"):
+        print(
+            "shipping labels: "
+            f"{summary['shipping_labels']} "
+            f"(${summary['shipping_label_cost_usd']:.4f} in "
+            "shipping label fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5081,6 +5196,16 @@ def main(argv=None):
                               "(signature_price_per_"
                               "envelope_usd, $1.25 per "
                               "envelope by default)")
+    p_route.add_argument("--shipping-labels", type=int,
+                         default=None,
+                         help="Shipping labels this "
+                              "task will buy, priced "
+                              "per label on top of "
+                              "chat tokens, postage "
+                              "not included "
+                              "(shipping_label_price_"
+                              "per_label_usd, $0.08 "
+                              "per label by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -5353,6 +5478,14 @@ def main(argv=None):
                               "envelope sent on top of "
                               "chat tokens ($1.25 per "
                               "envelope by default)")
+    p_batch.add_argument("--shipping-labels", type=int,
+                         default=None,
+                         help="Shipping labels per "
+                              "task, priced per label "
+                              "on top of chat tokens, "
+                              "postage not included "
+                              "($0.08 per label by "
+                              "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
