@@ -5488,3 +5488,116 @@ def test_cli_tax_transactions_batch_and_stats(tmp_path):
     assert summary["tax_transactions"] == 8
     assert summary["tax_cost_usd"] == 4.0
     assert router.summarise([])["tax_transactions"] == 0
+
+
+def test_estimate_cost_address_validation_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 100 address
+    # validations at $17 per 1,000 adds $1.70.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        address_validations=100) == 1.7015
+    assert router.address_validation_cost(config, 1000) == 17.0
+    assert router.address_validation_cost(config, 0) == 0.0
+    assert router.address_validation_cost(config, None) == 0.0
+    # A cheaper validation lane can say so.
+    config["address_validation_price_per_1k_usd"] = 8.5
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        address_validations=100) == 0.8515
+    for free in (None, 0):
+        config["address_validation_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            address_validations=100) == 0.0015
+    del config["address_validation_price_per_1k_usd"]
+    assert router.address_validation_cost(config, 100) == 1.7
+
+
+def test_address_validation_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        address_validations=100) == 1.70075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        address_validations=100) == 1.703
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        address_validations=100) == 1.70165
+    # The validation fee stacks with tax transactions.
+    assert router.estimate_cost(
+        "cheap", 2000, config, tax_transactions=4,
+        address_validations=100) == 3.7015
+
+
+def test_route_address_validations_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), address_validations=100)
+    assert record["address_validations"] == 100
+    assert record["address_validation_cost_usd"] == 1.7
+    assert record["estimated_cost_usd"] == 1.7015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "address_validations" not in plain
+
+
+def test_address_validation_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("validate the addresses", 0, config,
+                          str(log), address_validations=100)
+    assert record["estimated_cost_usd"] == 1.7
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 1.0
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("validate the addresses", 0, config,
+                     str(log), address_validations=100)
+
+
+def test_address_validation_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "100", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="address_validations"):
+            router.route("fix the typo", 2000, config, str(log),
+                         address_validations=bad)
+        with pytest.raises(ValueError,
+                           match="address_validations"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               address_validations=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "17", True):
+        config["address_validation_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="address_validation_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_address_validations_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--address-validations", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "address validations: 100 " \
+        "($1.7000 in address validation fees)" in out.stdout
+    assert "estimated cost: $1.7015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("validate the addresses\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--address-validations", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "address validations: 200 " \
+        "($3.4000 in address validation fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["address_validations"] == 200
+    assert summary["address_validation_cost_usd"] == 3.4
+    assert router.summarise([])["address_validations"] == 0
