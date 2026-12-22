@@ -5376,3 +5376,115 @@ def test_cli_shipping_labels_batch_and_stats(tmp_path):
     assert summary["shipping_labels"] == 20
     assert summary["shipping_label_cost_usd"] == 1.6
     assert router.summarise([])["shipping_labels"] == 0
+
+
+def test_estimate_cost_tax_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 4 tax
+    # transactions at $0.50 each adds $2.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        tax_transactions=4) == 2.0015
+    assert router.tax_cost(config, 1) == 0.5
+    assert router.tax_cost(config, 0) == 0.0
+    assert router.tax_cost(config, None) == 0.0
+    # A cheaper tax lane can say so.
+    config["tax_price_per_transaction_usd"] = 0.25
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        tax_transactions=4) == 1.0015
+    for free in (None, 0):
+        config["tax_price_per_transaction_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            tax_transactions=4) == 0.0015
+    del config["tax_price_per_transaction_usd"]
+    assert router.tax_cost(config, 4) == 2.0
+
+
+def test_tax_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        tax_transactions=4) == 2.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        tax_transactions=4) == 2.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        tax_transactions=4) == 2.00165
+    # The tax fee stacks with shipping labels.
+    assert router.estimate_cost(
+        "cheap", 2000, config, shipping_labels=10,
+        tax_transactions=4) == 2.8015
+
+
+def test_route_tax_transactions_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), tax_transactions=4)
+    assert record["tax_transactions"] == 4
+    assert record["tax_cost_usd"] == 2.0
+    assert record["estimated_cost_usd"] == 2.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "tax_transactions" not in plain
+
+
+def test_tax_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("tax the orders", 0, config,
+                          str(log), tax_transactions=4)
+    assert record["estimated_cost_usd"] == 2.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 1.0
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("tax the orders", 0, config,
+                     str(log), tax_transactions=4)
+
+
+def test_tax_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "4", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="tax_transactions"):
+            router.route("fix the typo", 2000, config, str(log),
+                         tax_transactions=bad)
+        with pytest.raises(ValueError,
+                           match="tax_transactions"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               tax_transactions=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.50", True):
+        config["tax_price_per_transaction_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="tax_price_per_transaction"):
+            router.validate_config(config)
+
+
+def test_cli_tax_transactions_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--tax-transactions", "4",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "tax transactions: 4 " \
+        "($2.0000 in tax fees)" in out.stdout
+    assert "estimated cost: $2.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("tax the orders\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--tax-transactions", "4",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "tax transactions: 8 " \
+        "($4.0000 in tax fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["tax_transactions"] == 8
+    assert summary["tax_cost_usd"] == 4.0
+    assert router.summarise([])["tax_transactions"] == 0
