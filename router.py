@@ -381,6 +381,15 @@ def default_config():
         # after 30 free. Set to null or 0 if labels are
         # free or bought another way.
         "shipping_label_price_per_label_usd": 0.08,
+        # A checkout agent that calculates sales tax
+        # through a tax API pays per transaction, apart
+        # from chat tokens and apart from the tax
+        # itself: Stripe Tax lists $0.50 per transaction
+        # through its API (10 calculation calls included,
+        # then $0.05 a call), or 0.5% of volume on its
+        # no-code integrations. Set to null or 0 if tax
+        # is calculated free or another way.
+        "tax_price_per_transaction_usd": 0.5,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -792,6 +801,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "shipping_label_price_per_label_usd must be a "
+            "non-negative number"
+        )
+    tax_price = config.get(
+        "tax_price_per_transaction_usd", 0.5)
+    if tax_price is not None and (
+        isinstance(tax_price, bool)
+        or not isinstance(tax_price, (int, float))
+        or tax_price < 0
+    ):
+        raise ValueError(
+            "tax_price_per_transaction_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1503,6 +1523,26 @@ def shipping_label_cost(config, shipping_labels):
     return round(shipping_labels * price, 6)
 
 
+def tax_cost(config, tax_transactions):
+    """Per-transaction fee for tax calculation, in USD.
+
+    Missing price means the usual $0.50 per
+    transaction (Stripe Tax lists $0.50 per
+    transaction through its API, 10 calculation calls
+    included then $0.05 a call, or 0.5% of volume on
+    no-code integrations); null means tax calculation
+    carries no fee. This is the calculation fee only,
+    not the tax collected. Count transactions taxed.
+    It runs on the tax platform, so neither the batch
+    lane, service tier nor data residency changes it.
+    """
+    price = config.get(
+        "tax_price_per_transaction_usd", 0.5)
+    if not tax_transactions or not price:
+        return 0.0
+    return round(tax_transactions * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1717,7 +1757,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           geocoding_requests=None,
           identity_checks=None,
           signature_envelopes=None,
-          shipping_labels=None):
+          shipping_labels=None,
+          tax_transactions=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -1931,6 +1972,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     with unknown chat tokens, unchanged by batch lane,
     service tier and data residency, and stacks with
     the signature fee.
+    tax_transactions adds the per-transaction tax
+    calculation fee (see tax_cost): each transaction
+    taxed bills flat apart from the tax itself, owed
+    with unknown chat tokens, unchanged by batch lane,
+    service tier and data residency, and stacks with
+    the shipping label fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -1954,7 +2001,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     voice call fee, the SMS fee, the email fee and
     the WhatsApp fee, the OTP fee and
     the geocoding fee, the identity fee and the
-    signature fee and the shipping label fee.
+    signature fee, the shipping label fee and
+    the tax fee.
     Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
@@ -2004,7 +2052,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + signature_cost(
                      config, signature_envelopes)
                  + shipping_label_cost(
-                     config, shipping_labels), 6)
+                     config, shipping_labels)
+                 + tax_cost(
+                     config, tax_transactions), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2121,7 +2171,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + signature_cost(
                      config, signature_envelopes)
                  + shipping_label_cost(
-                     config, shipping_labels), 6)
+                     config, shipping_labels)
+                 + tax_cost(
+                     config, tax_transactions), 6)
 
 
 def month_spent(records, now=None):
@@ -2170,7 +2222,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           geocoding_requests=None,
           identity_checks=None,
           signature_envelopes=None,
-          shipping_labels=None):
+          shipping_labels=None,
+          tax_transactions=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2476,6 +2529,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     budget treatment as the search fees. The log
     records "shipping_labels" and
     "shipping_label_cost_usd".
+    tax_transactions: transactions this task will
+    tax, priced at
+    tax_price_per_transaction_usd ($0.50 per
+    transaction by default, the tax itself not
+    included) on top of the token cost, with the same
+    baseline and budget treatment as the search fees.
+    The log records "tax_transactions" and
+    "tax_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2697,6 +2758,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "shipping_labels must be a "
+            "non-negative whole number"
+        )
+    if tax_transactions is not None and (
+        isinstance(tax_transactions, bool)
+        or not isinstance(tax_transactions, int)
+        or tax_transactions < 0
+    ):
+        raise ValueError(
+            "tax_transactions must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -2958,7 +3028,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          signature_envelopes=(
                              signature_envelopes),
                          shipping_labels=(
-                             shipping_labels))
+                             shipping_labels),
+                         tax_transactions=(
+                             tax_transactions))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3018,7 +3090,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          signature_envelopes=(
                              signature_envelopes),
                          shipping_labels=(
-                             shipping_labels))
+                             shipping_labels),
+                         tax_transactions=(
+                             tax_transactions))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3231,6 +3305,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["shipping_labels"] = shipping_labels
         record["shipping_label_cost_usd"] = shipping_label_cost(
             config, shipping_labels)
+    if tax_transactions is not None:
+        record["tax_transactions"] = tax_transactions
+        record["tax_cost_usd"] = tax_cost(
+            config, tax_transactions)
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3290,7 +3368,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           geocoding_requests=None,
           identity_checks=None,
           signature_envelopes=None,
-          shipping_labels=None):
+          shipping_labels=None,
+          tax_transactions=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3541,6 +3620,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "shipping_labels must be a "
             "non-negative whole number"
         )
+    if tax_transactions is not None and (
+        isinstance(tax_transactions, bool)
+        or not isinstance(tax_transactions, int)
+        or tax_transactions < 0
+    ):
+        raise ValueError(
+            "tax_transactions must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3693,7 +3781,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          signature_envelopes=(
                              signature_envelopes),
                          shipping_labels=(
-                             shipping_labels))
+                             shipping_labels),
+                         tax_transactions=(
+                             tax_transactions))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -3999,6 +4089,12 @@ def summarise(records):
         "shipping_label_cost_usd": round(sum(
             r.get("shipping_label_cost_usd", 0.0) for r in records
         ), 4),
+        "tax_transactions": sum(
+            r.get("tax_transactions", 0) for r in records
+        ),
+        "tax_cost_usd": round(sum(
+            r.get("tax_cost_usd", 0.0) for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4066,7 +4162,9 @@ def cmd_route(args):
                        signature_envelopes=(
                            args.signature_envelopes),
                        shipping_labels=(
-                           args.shipping_labels))
+                           args.shipping_labels),
+                       tax_transactions=(
+                           args.tax_transactions))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4343,6 +4441,13 @@ def cmd_route(args):
             f"(${record['shipping_label_cost_usd']:.4f} in "
             "shipping label fees)"
         )
+    if record.get("tax_transactions"):
+        print(
+            "tax transactions: "
+            f"{record['tax_transactions']} "
+            f"(${record['tax_cost_usd']:.4f} in "
+            "tax fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4371,7 +4476,8 @@ def cmd_route(args):
             or record.get("geocoding_requests")
             or record.get("identity_checks")
             or record.get("signature_envelopes")
-            or record.get("shipping_labels")):
+            or record.get("shipping_labels")
+            or record.get("tax_transactions")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4456,7 +4562,9 @@ def cmd_route_batch(args):
                        signature_envelopes=(
                            args.signature_envelopes),
                        shipping_labels=(
-                           args.shipping_labels))
+                           args.shipping_labels),
+                       tax_transactions=(
+                           args.tax_transactions))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -4748,6 +4856,13 @@ def cmd_stats(args):
             f"{summary['shipping_labels']} "
             f"(${summary['shipping_label_cost_usd']:.4f} in "
             "shipping label fees)"
+        )
+    if summary.get("tax_transactions"):
+        print(
+            "tax transactions: "
+            f"{summary['tax_transactions']} "
+            f"(${summary['tax_cost_usd']:.4f} in "
+            "tax fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5206,6 +5321,17 @@ def main(argv=None):
                               "(shipping_label_price_"
                               "per_label_usd, $0.08 "
                               "per label by default)")
+    p_route.add_argument("--tax-transactions", type=int,
+                         default=None,
+                         help="Transactions this "
+                              "task will tax, priced "
+                              "per transaction on top "
+                              "of chat tokens, the tax "
+                              "itself not included "
+                              "(tax_price_per_"
+                              "transaction_usd, $0.50 "
+                              "per transaction by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -5486,6 +5612,15 @@ def main(argv=None):
                               "postage not included "
                               "($0.08 per label by "
                               "default)")
+    p_batch.add_argument("--tax-transactions", type=int,
+                         default=None,
+                         help="Transactions to tax "
+                              "per task, priced per "
+                              "transaction on top of "
+                              "chat tokens, the tax "
+                              "itself not included "
+                              "($0.50 per transaction "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
