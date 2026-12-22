@@ -5715,3 +5715,117 @@ def test_cli_email_verifications_batch_and_stats(tmp_path):
     assert summary["email_verifications"] == 200
     assert summary["email_verification_cost_usd"] == 1.6
     assert router.summarise([])["email_verifications"] == 0
+
+
+def test_estimate_cost_directions_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 200 directions
+    # requests at $5 per 1,000 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        directions_requests=200) == 1.0015
+    assert router.directions_cost(config, 1000) == 5.0
+    assert router.directions_cost(config, 0) == 0.0
+    assert router.directions_cost(config, None) == 0.0
+    # A cheaper routing lane can say so.
+    config["directions_price_per_1k_usd"] = 2.5
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        directions_requests=200) == 0.5015
+    for free in (None, 0):
+        config["directions_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            directions_requests=200) == 0.0015
+    del config["directions_price_per_1k_usd"]
+    assert router.directions_cost(config, 200) == 1.0
+
+
+def test_directions_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        directions_requests=200) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        directions_requests=200) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        directions_requests=200) == 1.00165
+    # The directions fee stacks with geocoding:
+    # 200 geocoding requests at $5 per 1,000 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config, geocoding_requests=200,
+        directions_requests=200) == 2.0015
+
+
+def test_route_directions_requests_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), directions_requests=200)
+    assert record["directions_requests"] == 200
+    assert record["directions_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "directions_requests" not in plain
+
+
+def test_directions_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("plan the delivery route", 0, config,
+                          str(log), directions_requests=200)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("plan the delivery route", 0, config,
+                     str(log), directions_requests=200)
+
+
+def test_directions_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "200", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="directions_requests"):
+            router.route("fix the typo", 2000, config, str(log),
+                         directions_requests=bad)
+        with pytest.raises(ValueError,
+                           match="directions_requests"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               directions_requests=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "5", True):
+        config["directions_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="directions_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_directions_requests_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--directions-requests", "200",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "directions requests: 200 " \
+        "($1.0000 in directions fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("plan the delivery route\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--directions-requests", "200",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "directions requests: 400 " \
+        "($2.0000 in directions fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["directions_requests"] == 400
+    assert summary["directions_cost_usd"] == 2.0
+    assert router.summarise([])["directions_requests"] == 0
