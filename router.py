@@ -408,6 +408,16 @@ def default_config():
         # at $39 for 2,000). Set to null or 0 if
         # verification is free or done another way.
         "email_verification_price_per_1k_usd": 8.0,
+        # A delivery or trip agent that asks a maps
+        # platform for a route pays per directions
+        # request, apart from chat tokens and apart
+        # from geocoding the addresses: Google Compute
+        # Routes Essentials lists $5 per 1,000 requests
+        # after 10,000 free a month (Pro, with live
+        # traffic, $10 per 1,000 after 5,000 free). Set
+        # to null or 0 if routing is free, in a free
+        # allowance, or done another way.
+        "directions_price_per_1k_usd": 5.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -852,6 +862,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "email_verification_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    directions_price = config.get(
+        "directions_price_per_1k_usd", 5.0)
+    if directions_price is not None and (
+        isinstance(directions_price, bool)
+        or not isinstance(directions_price, (int, float))
+        or directions_price < 0
+    ):
+        raise ValueError(
+            "directions_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1621,6 +1642,27 @@ def email_verification_cost(config, email_verifications):
     return round(email_verifications * price / 1000, 6)
 
 
+
+def directions_cost(config, directions_requests):
+    """Per-request fee for directions, in USD.
+
+    Missing price means the usual $5 per 1,000
+    requests (Google Compute Routes Essentials lists
+    $5 per 1,000 after 10,000 free a month, Pro with
+    live traffic $10 per 1,000 after 5,000 free);
+    null means routing carries no fee. Count route
+    requests made, not legs or waypoints returned,
+    and not addresses geocoded. It runs on the maps
+    platform, so neither the batch lane, service
+    tier nor data residency changes it.
+    """
+    price = config.get(
+        "directions_price_per_1k_usd", 5.0)
+    if not directions_requests or not price:
+        return 0.0
+    return round(directions_requests * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1838,7 +1880,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           shipping_labels=None,
           tax_transactions=None,
           address_validations=None,
-          email_verifications=None):
+          email_verifications=None,
+          directions_requests=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2070,6 +2113,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the email, owed with unknown chat tokens, unchanged
     by batch lane, service tier and data residency, and
     stacks with the email fee.
+    directions_requests adds the per-request directions
+    fee (see directions_cost): each route requested
+    bills flat apart from geocoding its addresses, owed
+    with unknown chat tokens, unchanged by batch lane,
+    service tier and data residency, and stacks with
+    the geocoding fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2151,7 +2200,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + address_validation_cost(
                      config, address_validations)
                  + email_verification_cost(
-                     config, email_verifications), 6)
+                     config, email_verifications)
+                 + directions_cost(
+                     config, directions_requests), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2274,7 +2325,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + address_validation_cost(
                      config, address_validations)
                  + email_verification_cost(
-                     config, email_verifications), 6)
+                     config, email_verifications)
+                 + directions_cost(
+                     config, directions_requests), 6)
 
 
 def month_spent(records, now=None):
@@ -2326,7 +2379,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           shipping_labels=None,
           tax_transactions=None,
           address_validations=None,
-          email_verifications=None):
+          email_verifications=None,
+          directions_requests=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2654,6 +2708,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     the same baseline and budget treatment as the
     search fees. The log records "email_verifications"
     and "email_verification_cost_usd".
+    directions_requests: route requests this task will
+    make, priced at directions_price_per_1k_usd ($5
+    per 1,000 requests by default) on top of the
+    token cost, with the same baseline and budget
+    treatment as the search fees. The log records
+    "directions_requests" and "directions_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2902,6 +2962,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "email_verifications must be a "
+            "non-negative whole number"
+        )
+    if directions_requests is not None and (
+        isinstance(directions_requests, bool)
+        or not isinstance(directions_requests, int)
+        or directions_requests < 0
+    ):
+        raise ValueError(
+            "directions_requests must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -3169,7 +3238,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          address_validations=(
                              address_validations),
                          email_verifications=(
-                             email_verifications))
+                             email_verifications),
+                         directions_requests=(
+                             directions_requests))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3235,7 +3306,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          address_validations=(
                              address_validations),
                          email_verifications=(
-                             email_verifications))
+                             email_verifications),
+                         directions_requests=(
+                             directions_requests))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3462,6 +3535,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["email_verification_cost_usd"] = (
             email_verification_cost(
                 config, email_verifications))
+    if directions_requests is not None:
+        record["directions_requests"] = directions_requests
+        record["directions_cost_usd"] = (
+            directions_cost(
+                config, directions_requests))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3524,7 +3602,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           shipping_labels=None,
           tax_transactions=None,
           address_validations=None,
-          email_verifications=None):
+          email_verifications=None,
+          directions_requests=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3802,6 +3881,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "email_verifications must be a "
             "non-negative whole number"
         )
+    if directions_requests is not None and (
+        isinstance(directions_requests, bool)
+        or not isinstance(directions_requests, int)
+        or directions_requests < 0
+    ):
+        raise ValueError(
+            "directions_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3960,7 +4048,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          address_validations=(
                              address_validations),
                          email_verifications=(
-                             email_verifications))
+                             email_verifications),
+                         directions_requests=(
+                             directions_requests))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -4286,6 +4376,13 @@ def summarise(records):
             r.get("email_verification_cost_usd", 0.0)
             for r in records
         ), 4),
+        "directions_requests": sum(
+            r.get("directions_requests", 0) for r in records
+        ),
+        "directions_cost_usd": round(sum(
+            r.get("directions_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4359,7 +4456,9 @@ def cmd_route(args):
                        address_validations=(
                            args.address_validations),
                        email_verifications=(
-                           args.email_verifications))
+                           args.email_verifications),
+                       directions_requests=(
+                           args.directions_requests))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4657,6 +4756,13 @@ def cmd_route(args):
             f"(${record['email_verification_cost_usd']:.4f} in "
             "email verification fees)"
         )
+    if record.get("directions_requests"):
+        print(
+            "directions requests: "
+            f"{record['directions_requests']} "
+            f"(${record['directions_cost_usd']:.4f} in "
+            "directions fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4688,7 +4794,8 @@ def cmd_route(args):
             or record.get("shipping_labels")
             or record.get("tax_transactions")
             or record.get("address_validations")
-            or record.get("email_verifications")):
+            or record.get("email_verifications")
+            or record.get("directions_requests")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4779,7 +4886,9 @@ def cmd_route_batch(args):
                        address_validations=(
                            args.address_validations),
                        email_verifications=(
-                           args.email_verifications))
+                           args.email_verifications),
+                       directions_requests=(
+                           args.directions_requests))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -5092,6 +5201,13 @@ def cmd_stats(args):
             f"{summary['email_verifications']} "
             f"(${summary['email_verification_cost_usd']:.4f} in "
             "email verification fees)"
+        )
+    if summary.get("directions_requests"):
+        print(
+            "directions requests: "
+            f"{summary['directions_requests']} "
+            f"(${summary['directions_cost_usd']:.4f} in "
+            "directions fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5579,6 +5695,15 @@ def main(argv=None):
                               "(email_verification_"
                               "price_per_1k_usd, $8 "
                               "per 1,000 by default)")
+    p_route.add_argument("--directions-requests", type=int,
+                         default=None,
+                         help="Route requests this "
+                              "task will make, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "(directions_price_"
+                              "per_1k_usd, $5 "
+                              "per 1,000 by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -5882,6 +6007,14 @@ def main(argv=None):
                               "priced per 1,000 on "
                               "top of chat tokens "
                               "($8 per 1,000 by "
+                              "default)")
+    p_batch.add_argument("--directions-requests", type=int,
+                         default=None,
+                         help="Route requests to "
+                              "make per task, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "($5 per 1,000 by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
