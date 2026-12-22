@@ -692,6 +692,21 @@ estimated cost: $2.0015
 
 The rate is `tax_price_per_transaction_usd` in `router.json` (0.5 by default; set your provider's per-transaction rate, or `null`/`0` if tax is calculated free or another way). This is the calculation fee only, so add the tax collected itself separately if you need the full checkout cost. Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline taxes the same transactions, so the saving still measures routing alone, and tax and shipping label fees stack when a task taxes an order and then posts it. The log records `tax_transactions` and `tax_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals tax transactions and their fees.
 
+### Address validation fees
+
+A checkout or fulfilment agent that validates postal addresses before shipping pays per validation, apart from the chat tokens driving it, apart from geocoding the address and apart from the shipping label itself: Google Address Validation Pro lists $17 per 1,000 requests after 5,000 free a month, and its Enterprise SKU $25 per 1,000 after 1,000 free. Count addresses validated, not addresses that pass, with `--address-validations`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --address-validations 100
+```
+
+```text
+address validations: 100 ($1.7000 in address validation fees)
+estimated cost: $1.7015
+```
+
+The rate is `address_validation_price_per_1k_usd` in `router.json` (17 by default; set your provider's per-1,000 rate, or `null`/`0` if validation is free or done another way; if you are still inside a free allowance, set it to `0` until you pass it). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline validates the same addresses, so the saving still measures routing alone, and address validation and tax fees stack when a task checks the delivery address and then taxes the order. The log records `address_validations` and `address_validation_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals address validations and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -875,7 +890,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-325 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+331 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
