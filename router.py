@@ -400,6 +400,14 @@ def default_config():
         # validation is free, in a free allowance, or
         # done another way.
         "address_validation_price_per_1k_usd": 17.0,
+        # An outreach or signup agent that checks email
+        # addresses before sending pays per verification,
+        # apart from chat tokens and apart from sending
+        # the email itself: NeverBounce lists $8 per
+        # 1,000 credits pay as you go (ZeroBounce starts
+        # at $39 for 2,000). Set to null or 0 if
+        # verification is free or done another way.
+        "email_verification_price_per_1k_usd": 8.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -833,6 +841,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "address_validation_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    email_verification_price = config.get(
+        "email_verification_price_per_1k_usd", 8.0)
+    if email_verification_price is not None and (
+        isinstance(email_verification_price, bool)
+        or not isinstance(email_verification_price, (int, float))
+        or email_verification_price < 0
+    ):
+        raise ValueError(
+            "email_verification_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1583,6 +1602,25 @@ def address_validation_cost(config, address_validations):
     return round(address_validations * price / 1000, 6)
 
 
+def email_verification_cost(config, email_verifications):
+    """Per-check fee for email verification, in USD.
+
+    Missing price means the usual $8 per 1,000 checks
+    (NeverBounce lists $8 per 1,000 credits pay as
+    you go, ZeroBounce starts at $39 for 2,000); null
+    means verification carries no fee. Count addresses
+    checked, not addresses that pass, and not emails
+    sent. It runs on the verification platform, so
+    neither the batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "email_verification_price_per_1k_usd", 8.0)
+    if not email_verifications or not price:
+        return 0.0
+    return round(email_verifications * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1799,7 +1837,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           signature_envelopes=None,
           shipping_labels=None,
           tax_transactions=None,
-          address_validations=None):
+          address_validations=None,
+          email_verifications=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2025,6 +2064,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the shipping label, owed with unknown chat tokens,
     unchanged by batch lane, service tier and data
     residency, and stacks with the tax fee and the address validation fee.
+    email_verifications adds the per-check email
+    verification fee (see email_verification_cost):
+    each address checked bills flat apart from sending
+    the email, owed with unknown chat tokens, unchanged
+    by batch lane, service tier and data residency, and
+    stacks with the email fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2049,7 +2094,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     the WhatsApp fee, the OTP fee and
     the geocoding fee, the identity fee and the
     signature fee, the shipping label fee and
-    the tax fee.
+    the tax fee, the address validation fee and
+    the email verification fee.
     Returns 0.0 when tokens is unknown and no searches,
     container time or storage are given; the
     estimate is a planning aid, not a bill."""
@@ -2103,7 +2149,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + tax_cost(
                      config, tax_transactions)
                  + address_validation_cost(
-                     config, address_validations), 6)
+                     config, address_validations)
+                 + email_verification_cost(
+                     config, email_verifications), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2224,7 +2272,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + tax_cost(
                      config, tax_transactions)
                  + address_validation_cost(
-                     config, address_validations), 6)
+                     config, address_validations)
+                 + email_verification_cost(
+                     config, email_verifications), 6)
 
 
 def month_spent(records, now=None):
@@ -2275,7 +2325,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           signature_envelopes=None,
           shipping_labels=None,
           tax_transactions=None,
-          address_validations=None):
+          address_validations=None,
+          email_verifications=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2596,6 +2647,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     with the same baseline and budget treatment as the
     search fees. The log records "address_validations"
     and "address_validation_cost_usd".
+    email_verifications: email addresses this task
+    will verify, priced at
+    email_verification_price_per_1k_usd ($8 per 1,000
+    checks by default) on top of the token cost, with
+    the same baseline and budget treatment as the
+    search fees. The log records "email_verifications"
+    and "email_verification_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2835,6 +2893,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "address_validations must be a "
+            "non-negative whole number"
+        )
+    if email_verifications is not None and (
+        isinstance(email_verifications, bool)
+        or not isinstance(email_verifications, int)
+        or email_verifications < 0
+    ):
+        raise ValueError(
+            "email_verifications must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -3100,7 +3167,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          tax_transactions=(
                              tax_transactions),
                          address_validations=(
-                             address_validations))
+                             address_validations),
+                         email_verifications=(
+                             email_verifications))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3164,7 +3233,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          tax_transactions=(
                              tax_transactions),
                          address_validations=(
-                             address_validations))
+                             address_validations),
+                         email_verifications=(
+                             email_verifications))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3386,6 +3457,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["address_validation_cost_usd"] = (
             address_validation_cost(
                 config, address_validations))
+    if email_verifications is not None:
+        record["email_verifications"] = email_verifications
+        record["email_verification_cost_usd"] = (
+            email_verification_cost(
+                config, email_verifications))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3447,7 +3523,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           signature_envelopes=None,
           shipping_labels=None,
           tax_transactions=None,
-          address_validations=None):
+          address_validations=None,
+          email_verifications=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3716,6 +3793,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "address_validations must be a "
             "non-negative whole number"
         )
+    if email_verifications is not None and (
+        isinstance(email_verifications, bool)
+        or not isinstance(email_verifications, int)
+        or email_verifications < 0
+    ):
+        raise ValueError(
+            "email_verifications must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3872,7 +3958,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          tax_transactions=(
                              tax_transactions),
                          address_validations=(
-                             address_validations))
+                             address_validations),
+                         email_verifications=(
+                             email_verifications))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -4191,6 +4279,13 @@ def summarise(records):
             r.get("address_validation_cost_usd", 0.0)
             for r in records
         ), 4),
+        "email_verifications": sum(
+            r.get("email_verifications", 0) for r in records
+        ),
+        "email_verification_cost_usd": round(sum(
+            r.get("email_verification_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4262,7 +4357,9 @@ def cmd_route(args):
                        tax_transactions=(
                            args.tax_transactions),
                        address_validations=(
-                           args.address_validations))
+                           args.address_validations),
+                       email_verifications=(
+                           args.email_verifications))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4553,6 +4650,13 @@ def cmd_route(args):
             f"(${record['address_validation_cost_usd']:.4f} in "
             "address validation fees)"
         )
+    if record.get("email_verifications"):
+        print(
+            "email verifications: "
+            f"{record['email_verifications']} "
+            f"(${record['email_verification_cost_usd']:.4f} in "
+            "email verification fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4583,7 +4687,8 @@ def cmd_route(args):
             or record.get("signature_envelopes")
             or record.get("shipping_labels")
             or record.get("tax_transactions")
-            or record.get("address_validations")):
+            or record.get("address_validations")
+            or record.get("email_verifications")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4672,7 +4777,9 @@ def cmd_route_batch(args):
                        tax_transactions=(
                            args.tax_transactions),
                        address_validations=(
-                           args.address_validations))
+                           args.address_validations),
+                       email_verifications=(
+                           args.email_verifications))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -4978,6 +5085,13 @@ def cmd_stats(args):
             f"{summary['address_validations']} "
             f"(${summary['address_validation_cost_usd']:.4f} in "
             "address validation fees)"
+        )
+    if summary.get("email_verifications"):
+        print(
+            "email verifications: "
+            f"{summary['email_verifications']} "
+            f"(${summary['email_verification_cost_usd']:.4f} in "
+            "email verification fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5456,6 +5570,15 @@ def main(argv=None):
                               "(address_validation_"
                               "price_per_1k_usd, $17 "
                               "per 1,000 by default)")
+    p_route.add_argument("--email-verifications", type=int,
+                         default=None,
+                         help="Email addresses this "
+                              "task will verify, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "(email_verification_"
+                              "price_per_1k_usd, $8 "
+                              "per 1,000 by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -5752,6 +5875,14 @@ def main(argv=None):
                               "1,000 on top of chat "
                               "tokens ($17 per 1,000 "
                               "by default)")
+    p_batch.add_argument("--email-verifications", type=int,
+                         default=None,
+                         help="Email addresses to "
+                              "verify per task, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "($8 per 1,000 by "
+                              "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
