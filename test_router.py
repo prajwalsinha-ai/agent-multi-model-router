@@ -6173,3 +6173,119 @@ def test_cli_proxy_gb_batch_and_stats(tmp_path):
     assert summary["proxy_gb"] == 0.2
     assert summary["proxy_cost_usd"] == 1.6
     assert router.summarise([])["proxy_gb"] == 0
+
+
+def test_estimate_cost_meeting_bot_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 96 minutes
+    # of meeting bot recording at $0.50 per hour
+    # adds $0.80, fractional minutes pro rata.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        meeting_bot_minutes=96) == 0.8015
+    assert router.meeting_bot_cost(config, 60) == 0.5
+    assert router.meeting_bot_cost(config, 0) == 0.0
+    assert router.meeting_bot_cost(config, None) == 0.0
+    # A cheaper startup lane can say so.
+    config["meeting_bot_price_per_hour_usd"] = 0.25
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        meeting_bot_minutes=96) == 0.4015
+    for free in (None, 0):
+        config["meeting_bot_price_per_hour_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            meeting_bot_minutes=96) == 0.0015
+    del config["meeting_bot_price_per_hour_usd"]
+    assert router.meeting_bot_cost(config, 96) == 0.8
+
+
+def test_meeting_bot_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        meeting_bot_minutes=96) == 0.80075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        meeting_bot_minutes=96) == 0.803
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        meeting_bot_minutes=96) == 0.80165
+    # The meeting bot fee stacks with transcription:
+    # 10 transcription minutes at $0.0045 a minute
+    # adds $0.045 on top of the $0.80 of recording.
+    assert router.estimate_cost(
+        "cheap", 2000, config, transcription_minutes=10,
+        meeting_bot_minutes=96) == 0.8465
+
+
+def test_route_meeting_bot_minutes_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), meeting_bot_minutes=96)
+    assert record["meeting_bot_minutes"] == 96
+    assert record["meeting_bot_cost_usd"] == 0.8
+    assert record["estimated_cost_usd"] == 0.8015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "meeting_bot_minutes" not in plain
+
+
+def test_meeting_bot_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("summarise this meeting", 0, config,
+                          str(log), meeting_bot_minutes=96)
+    assert record["estimated_cost_usd"] == 0.8
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("summarise this meeting", 0, config,
+                     str(log), meeting_bot_minutes=96)
+
+
+def test_meeting_bot_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "96", True):
+        with pytest.raises(ValueError,
+                           match="meeting_bot_minutes"):
+            router.route("fix the typo", 2000, config, str(log),
+                         meeting_bot_minutes=bad)
+        with pytest.raises(ValueError,
+                           match="meeting_bot_minutes"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               meeting_bot_minutes=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.5", True):
+        config["meeting_bot_price_per_hour_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="meeting_bot_price_per_hour"):
+            router.validate_config(config)
+
+
+def test_cli_meeting_bot_minutes_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--meeting-bot-minutes", "96",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "meeting bot: 96.0 minutes " \
+        "($0.8000 in meeting bot fees)" in out.stdout
+    assert "estimated cost: $0.8015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("summarise this meeting\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--meeting-bot-minutes", "96",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "meeting bot: 192.0 minutes " \
+        "($1.6000 in meeting bot fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["meeting_bot_minutes"] == 192
+    assert summary["meeting_bot_cost_usd"] == 1.6
+    assert router.summarise([])["meeting_bot_minutes"] == 0
