@@ -439,6 +439,17 @@ def default_config():
         # status) bill on top. Set to null or 0 if
         # lookups are free or done another way.
         "phone_lookup_price_per_lookup_usd": 0.008,
+        # A scraping or web agent routed through
+        # residential proxies pays per gigabyte of
+        # traffic, apart from chat tokens and apart
+        # from hosted browser minutes: Bright Data
+        # lists $8.00 per GB pay as you go for
+        # residential traffic, Oxylabs $5.00 per GB
+        # on its smallest plan, falling with volume.
+        # Fractional gigabytes bill pro rata. Set to
+        # null or 0 if traffic is direct, datacentre
+        # flat-rate, or proxied another way.
+        "proxy_price_per_gb_usd": 8.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -916,6 +927,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "phone_lookup_price_per_lookup_usd must be a "
+            "non-negative number"
+        )
+    proxy_price = config.get(
+        "proxy_price_per_gb_usd", 8.0)
+    if proxy_price is not None and (
+        isinstance(proxy_price, bool)
+        or not isinstance(proxy_price, (int, float))
+        or proxy_price < 0
+    ):
+        raise ValueError(
+            "proxy_price_per_gb_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1751,6 +1773,28 @@ def phone_lookup_cost(config, phone_lookups):
     return round(phone_lookups * price, 6)
 
 
+def proxy_cost(config, proxy_gb):
+    """Per-gigabyte fee for residential proxy traffic, in USD.
+
+    Missing price means the usual $8.00 per GB
+    (Bright Data lists $8.00 per GB pay as you go
+    for residential traffic; Oxylabs lists $5.00
+    per GB on its smallest plan, falling to $2.00
+    at enterprise volume); null means proxy traffic
+    carries no fee. Count gigabytes that pass
+    through the proxy, fractional gigabytes pro
+    rata, not requests made or browser minutes
+    rented. It runs on the proxy network, so
+    neither the batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "proxy_price_per_gb_usd", 8.0)
+    if not proxy_gb or not price:
+        return 0.0
+    return round(proxy_gb * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1971,7 +2015,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           email_verifications=None,
           directions_requests=None,
           places_searches=None,
-          phone_lookups=None):
+          phone_lookups=None,
+          proxy_gb=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2221,6 +2266,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     number, owed with unknown chat tokens, unchanged
     by batch lane, service tier and data residency,
     and stacks with the SMS and OTP fees.
+    proxy_gb adds the per-gigabyte residential
+    proxy fee (see proxy_cost): traffic through
+    the proxy bills flat apart from any hosted
+    browser session carrying it, owed with unknown
+    chat tokens, unchanged by batch lane, service
+    tier and data residency, and stacks with the
+    browser fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2308,7 +2360,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + places_search_cost(
                      config, places_searches)
                  + phone_lookup_cost(
-                     config, phone_lookups), 6)
+                     config, phone_lookups)
+                 + proxy_cost(
+                     config, proxy_gb), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2437,7 +2491,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + places_search_cost(
                      config, places_searches)
                  + phone_lookup_cost(
-                     config, phone_lookups), 6)
+                     config, phone_lookups)
+                 + proxy_cost(
+                     config, proxy_gb), 6)
 
 
 def month_spent(records, now=None):
@@ -2492,7 +2548,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           email_verifications=None,
           directions_requests=None,
           places_searches=None,
-          phone_lookups=None):
+          phone_lookups=None,
+          proxy_gb=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2840,6 +2897,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     with the same baseline and budget treatment as
     the search fees. The log records
     "phone_lookups" and "phone_lookup_cost_usd".
+    proxy_gb: gigabytes of residential proxy
+    traffic this task will use, priced at
+    proxy_price_per_gb_usd ($8 per GB by default)
+    on top of the token cost, with the same
+    baseline and budget treatment as the search
+    fees. The log records "proxy_gb" and
+    "proxy_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3117,6 +3181,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "phone_lookups must be a "
             "non-negative whole number"
         )
+    if proxy_gb is not None and (
+        isinstance(proxy_gb, bool)
+        or not isinstance(proxy_gb, (int, float))
+        or proxy_gb < 0
+    ):
+        raise ValueError(
+            "proxy_gb must be a non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3388,7 +3460,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          places_searches=(
                              places_searches),
                          phone_lookups=(
-                             phone_lookups))
+                             phone_lookups),
+                         proxy_gb=proxy_gb)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3460,7 +3533,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          places_searches=(
                              places_searches),
                          phone_lookups=(
-                             phone_lookups))
+                             phone_lookups),
+                         proxy_gb=proxy_gb)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3702,6 +3776,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["phone_lookup_cost_usd"] = (
             phone_lookup_cost(
                 config, phone_lookups))
+    if proxy_gb is not None:
+        record["proxy_gb"] = proxy_gb
+        record["proxy_cost_usd"] = (
+            proxy_cost(
+                config, proxy_gb))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3767,7 +3846,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           email_verifications=None,
           directions_requests=None,
           places_searches=None,
-          phone_lookups=None):
+          phone_lookups=None,
+          proxy_gb=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -4072,6 +4152,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "phone_lookups must be a "
             "non-negative whole number"
         )
+    if proxy_gb is not None and (
+        isinstance(proxy_gb, bool)
+        or not isinstance(proxy_gb, (int, float))
+        or proxy_gb < 0
+    ):
+        raise ValueError(
+            "proxy_gb must be a non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4236,7 +4324,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          places_searches=(
                              places_searches),
                          phone_lookups=(
-                             phone_lookups))
+                             phone_lookups),
+                         proxy_gb=proxy_gb)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -4583,6 +4672,13 @@ def summarise(records):
             r.get("phone_lookup_cost_usd", 0.0)
             for r in records
         ), 4),
+        "proxy_gb": round(sum(
+            r.get("proxy_gb", 0) for r in records
+        ), 6),
+        "proxy_cost_usd": round(sum(
+            r.get("proxy_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4662,7 +4758,8 @@ def cmd_route(args):
                        places_searches=(
                            args.places_searches),
                        phone_lookups=(
-                           args.phone_lookups))
+                           args.phone_lookups),
+                       proxy_gb=args.proxy_gb)
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4981,6 +5078,13 @@ def cmd_route(args):
             f"(${record['phone_lookup_cost_usd']:.4f} in "
             "phone lookup fees)"
         )
+    if record.get("proxy_gb"):
+        print(
+            "proxy traffic: "
+            f"{record['proxy_gb']} GB "
+            f"(${record['proxy_cost_usd']:.4f} in "
+            "proxy fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -5015,7 +5119,8 @@ def cmd_route(args):
             or record.get("email_verifications")
             or record.get("directions_requests")
             or record.get("places_searches")
-            or record.get("phone_lookups")):
+            or record.get("phone_lookups")
+            or record.get("proxy_gb")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -5112,7 +5217,8 @@ def cmd_route_batch(args):
                        places_searches=(
                            args.places_searches),
                        phone_lookups=(
-                           args.phone_lookups))
+                           args.phone_lookups),
+                       proxy_gb=args.proxy_gb)
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -5446,6 +5552,13 @@ def cmd_stats(args):
             f"{summary['phone_lookups']} "
             f"(${summary['phone_lookup_cost_usd']:.4f} in "
             "phone lookup fees)"
+        )
+    if summary.get("proxy_gb"):
+        print(
+            "proxy traffic: "
+            f"{summary['proxy_gb']} GB "
+            f"(${summary['proxy_cost_usd']:.4f} in "
+            "proxy fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5960,6 +6073,16 @@ def main(argv=None):
                               "tokens (phone_lookup_"
                               "price_per_lookup_usd, "
                               "$0.008 by default)")
+    p_route.add_argument("--proxy-gb", type=float,
+                         default=None,
+                         help="Gigabytes of "
+                              "residential proxy "
+                              "traffic this task "
+                              "will use, priced per "
+                              "GB on top of chat "
+                              "tokens (proxy_price_"
+                              "per_gb_usd, $8 by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -6287,6 +6410,15 @@ def main(argv=None):
                               "task, priced per "
                               "lookup on top of chat "
                               "tokens ($0.008 by "
+                              "default)")
+    p_batch.add_argument("--proxy-gb", type=float,
+                         default=None,
+                         help="Gigabytes of "
+                              "residential proxy "
+                              "traffic to use per "
+                              "task, priced per GB "
+                              "on top of chat "
+                              "tokens ($8 by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
