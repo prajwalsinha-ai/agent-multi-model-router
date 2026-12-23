@@ -6057,3 +6057,119 @@ def test_cli_phone_lookups_batch_and_stats(tmp_path):
     assert summary["phone_lookups"] == 200
     assert summary["phone_lookup_cost_usd"] == 1.6
     assert router.summarise([])["phone_lookups"] == 0
+
+
+def test_estimate_cost_proxy_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 0.1 GB of
+    # residential proxy traffic at $8 per GB adds
+    # $0.80, fractional gigabytes pro rata.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        proxy_gb=0.1) == 0.8015
+    assert router.proxy_cost(config, 1) == 8.0
+    assert router.proxy_cost(config, 0) == 0.0
+    assert router.proxy_cost(config, None) == 0.0
+    # A cheaper volume lane can say so.
+    config["proxy_price_per_gb_usd"] = 5
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        proxy_gb=0.1) == 0.5015
+    for free in (None, 0):
+        config["proxy_price_per_gb_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            proxy_gb=0.1) == 0.0015
+    del config["proxy_price_per_gb_usd"]
+    assert router.proxy_cost(config, 0.1) == 0.8
+
+
+def test_proxy_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        proxy_gb=0.1) == 0.80075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        proxy_gb=0.1) == 0.803
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        proxy_gb=0.1) == 0.80165
+    # The proxy fee stacks with browser minutes:
+    # 30 hosted browser minutes at $0.10/hour adds
+    # $0.05 on top of the $0.80 of proxy traffic.
+    assert router.estimate_cost(
+        "cheap", 2000, config, browser_minutes=30,
+        proxy_gb=0.1) == 0.8515
+
+
+def test_route_proxy_gb_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), proxy_gb=0.1)
+    assert record["proxy_gb"] == 0.1
+    assert record["proxy_cost_usd"] == 0.8
+    assert record["estimated_cost_usd"] == 0.8015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "proxy_gb" not in plain
+
+
+def test_proxy_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("crawl these pages", 0, config,
+                          str(log), proxy_gb=0.1)
+    assert record["estimated_cost_usd"] == 0.8
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("crawl these pages", 0, config,
+                     str(log), proxy_gb=0.1)
+
+
+def test_proxy_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-0.1, "0.1", True):
+        with pytest.raises(ValueError,
+                           match="proxy_gb"):
+            router.route("fix the typo", 2000, config, str(log),
+                         proxy_gb=bad)
+        with pytest.raises(ValueError,
+                           match="proxy_gb"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               proxy_gb=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "8", True):
+        config["proxy_price_per_gb_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="proxy_price_per_gb"):
+            router.validate_config(config)
+
+
+def test_cli_proxy_gb_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--proxy-gb", "0.1",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "proxy traffic: 0.1 GB " \
+        "($0.8000 in proxy fees)" in out.stdout
+    assert "estimated cost: $0.8015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("crawl these pages\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--proxy-gb", "0.1",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "proxy traffic: 0.2 GB " \
+        "($1.6000 in proxy fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["proxy_gb"] == 0.2
+    assert summary["proxy_cost_usd"] == 1.6
+    assert router.summarise([])["proxy_gb"] == 0
