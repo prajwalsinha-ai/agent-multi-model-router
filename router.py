@@ -418,6 +418,16 @@ def default_config():
         # to null or 0 if routing is free, in a free
         # allowance, or done another way.
         "directions_price_per_1k_usd": 5.0,
+        # A local-business or trip agent that searches
+        # for places pays per places search, apart from
+        # chat tokens and apart from geocoding or
+        # routing to what it finds: Google Places Text
+        # Search and Nearby Search Pro list $32 per
+        # 1,000 requests after 5,000 free a month
+        # (Enterprise fields $35, reviews $40). Set to
+        # null or 0 if searching is free, in a free
+        # allowance, or done another way.
+        "places_search_price_per_1k_usd": 32.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -873,6 +883,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "directions_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    places_search_price = config.get(
+        "places_search_price_per_1k_usd", 32.0)
+    if places_search_price is not None and (
+        isinstance(places_search_price, bool)
+        or not isinstance(places_search_price, (int, float))
+        or places_search_price < 0
+    ):
+        raise ValueError(
+            "places_search_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1663,6 +1684,28 @@ def directions_cost(config, directions_requests):
     return round(directions_requests * price / 1000, 6)
 
 
+def places_search_cost(config, places_searches):
+    """Per-request fee for places searches, in USD.
+
+    Missing price means the usual $32 per 1,000
+    requests (Google Places Text Search and Nearby
+    Search Pro list $32 per 1,000 after 5,000 free
+    a month, Enterprise fields $35 per 1,000 and
+    reviews $40 per 1,000 after 1,000 free); null
+    means searching carries no fee. Count search
+    requests made, not places returned (one search
+    can return up to 20), and not addresses
+    geocoded or routes requested. It runs on the
+    maps platform, so neither the batch lane,
+    service tier nor data residency changes it.
+    """
+    price = config.get(
+        "places_search_price_per_1k_usd", 32.0)
+    if not places_searches or not price:
+        return 0.0
+    return round(places_searches * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1881,7 +1924,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           tax_transactions=None,
           address_validations=None,
           email_verifications=None,
-          directions_requests=None):
+          directions_requests=None,
+          places_searches=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2119,6 +2163,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     with unknown chat tokens, unchanged by batch lane,
     service tier and data residency, and stacks with
     the geocoding fee.
+    places_searches adds the per-request places search
+    fee (see places_search_cost): each search requested
+    bills flat apart from geocoding or routing to the
+    places found, owed with unknown chat tokens,
+    unchanged by batch lane, service tier and data
+    residency, and stacks with the directions fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2202,7 +2252,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + email_verification_cost(
                      config, email_verifications)
                  + directions_cost(
-                     config, directions_requests), 6)
+                     config, directions_requests)
+                 + places_search_cost(
+                     config, places_searches), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2327,7 +2379,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + email_verification_cost(
                      config, email_verifications)
                  + directions_cost(
-                     config, directions_requests), 6)
+                     config, directions_requests)
+                 + places_search_cost(
+                     config, places_searches), 6)
 
 
 def month_spent(records, now=None):
@@ -2380,7 +2434,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           tax_transactions=None,
           address_validations=None,
           email_verifications=None,
-          directions_requests=None):
+          directions_requests=None,
+          places_searches=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2714,6 +2769,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     token cost, with the same baseline and budget
     treatment as the search fees. The log records
     "directions_requests" and "directions_cost_usd".
+    places_searches: places searches this task will
+    make, priced at places_search_price_per_1k_usd
+    ($32 per 1,000 requests by default) on top of
+    the token cost, with the same baseline and
+    budget treatment as the search fees. The log
+    records "places_searches" and
+    "places_search_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -2971,6 +3033,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "directions_requests must be a "
+            "non-negative whole number"
+        )
+    if places_searches is not None and (
+        isinstance(places_searches, bool)
+        or not isinstance(places_searches, int)
+        or places_searches < 0
+    ):
+        raise ValueError(
+            "places_searches must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -3240,7 +3311,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          email_verifications=(
                              email_verifications),
                          directions_requests=(
-                             directions_requests))
+                             directions_requests),
+                         places_searches=(
+                             places_searches))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3308,7 +3381,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          email_verifications=(
                              email_verifications),
                          directions_requests=(
-                             directions_requests))
+                             directions_requests),
+                         places_searches=(
+                             places_searches))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3540,6 +3615,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["directions_cost_usd"] = (
             directions_cost(
                 config, directions_requests))
+    if places_searches is not None:
+        record["places_searches"] = places_searches
+        record["places_search_cost_usd"] = (
+            places_search_cost(
+                config, places_searches))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3603,7 +3683,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           tax_transactions=None,
           address_validations=None,
           email_verifications=None,
-          directions_requests=None):
+          directions_requests=None,
+          places_searches=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3890,6 +3971,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "directions_requests must be a "
             "non-negative whole number"
         )
+    if places_searches is not None and (
+        isinstance(places_searches, bool)
+        or not isinstance(places_searches, int)
+        or places_searches < 0
+    ):
+        raise ValueError(
+            "places_searches must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4050,7 +4140,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          email_verifications=(
                              email_verifications),
                          directions_requests=(
-                             directions_requests))
+                             directions_requests),
+                         places_searches=(
+                             places_searches))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -4383,6 +4475,13 @@ def summarise(records):
             r.get("directions_cost_usd", 0.0)
             for r in records
         ), 4),
+        "places_searches": sum(
+            r.get("places_searches", 0) for r in records
+        ),
+        "places_search_cost_usd": round(sum(
+            r.get("places_search_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4458,7 +4557,9 @@ def cmd_route(args):
                        email_verifications=(
                            args.email_verifications),
                        directions_requests=(
-                           args.directions_requests))
+                           args.directions_requests),
+                       places_searches=(
+                           args.places_searches))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4763,6 +4864,13 @@ def cmd_route(args):
             f"(${record['directions_cost_usd']:.4f} in "
             "directions fees)"
         )
+    if record.get("places_searches"):
+        print(
+            "places searches: "
+            f"{record['places_searches']} "
+            f"(${record['places_search_cost_usd']:.4f} in "
+            "places search fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4795,7 +4903,8 @@ def cmd_route(args):
             or record.get("tax_transactions")
             or record.get("address_validations")
             or record.get("email_verifications")
-            or record.get("directions_requests")):
+            or record.get("directions_requests")
+            or record.get("places_searches")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4888,7 +4997,9 @@ def cmd_route_batch(args):
                        email_verifications=(
                            args.email_verifications),
                        directions_requests=(
-                           args.directions_requests))
+                           args.directions_requests),
+                       places_searches=(
+                           args.places_searches))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -5208,6 +5319,13 @@ def cmd_stats(args):
             f"{summary['directions_requests']} "
             f"(${summary['directions_cost_usd']:.4f} in "
             "directions fees)"
+        )
+    if summary.get("places_searches"):
+        print(
+            "places searches: "
+            f"{summary['places_searches']} "
+            f"(${summary['places_search_cost_usd']:.4f} in "
+            "places search fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5704,6 +5822,15 @@ def main(argv=None):
                               "(directions_price_"
                               "per_1k_usd, $5 "
                               "per 1,000 by default)")
+    p_route.add_argument("--places-searches", type=int,
+                         default=None,
+                         help="Places searches this "
+                              "task will make, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "(places_search_price_"
+                              "per_1k_usd, $32 "
+                              "per 1,000 by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -6015,6 +6142,14 @@ def main(argv=None):
                               "priced per 1,000 on "
                               "top of chat tokens "
                               "($5 per 1,000 by "
+                              "default)")
+    p_batch.add_argument("--places-searches", type=int,
+                         default=None,
+                         help="Places searches to "
+                              "make per task, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "($32 per 1,000 by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
