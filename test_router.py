@@ -5829,3 +5829,117 @@ def test_cli_directions_requests_batch_and_stats(tmp_path):
     assert summary["directions_requests"] == 400
     assert summary["directions_cost_usd"] == 2.0
     assert router.summarise([])["directions_requests"] == 0
+
+
+def test_estimate_cost_places_search_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 25 places
+    # searches at $32 per 1,000 adds $0.80.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        places_searches=25) == 0.8015
+    assert router.places_search_cost(config, 1000) == 32.0
+    assert router.places_search_cost(config, 0) == 0.0
+    assert router.places_search_cost(config, None) == 0.0
+    # A cheaper search lane can say so.
+    config["places_search_price_per_1k_usd"] = 16
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        places_searches=25) == 0.4015
+    for free in (None, 0):
+        config["places_search_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            places_searches=25) == 0.0015
+    del config["places_search_price_per_1k_usd"]
+    assert router.places_search_cost(config, 25) == 0.8
+
+
+def test_places_search_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        places_searches=25) == 0.80075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        places_searches=25) == 0.803
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        places_searches=25) == 0.80165
+    # The places search fee stacks with directions:
+    # 200 directions requests at $5 per 1,000 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config, directions_requests=200,
+        places_searches=25) == 1.8015
+
+
+def test_route_places_searches_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), places_searches=25)
+    assert record["places_searches"] == 25
+    assert record["places_search_cost_usd"] == 0.8
+    assert record["estimated_cost_usd"] == 0.8015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "places_searches" not in plain
+
+
+def test_places_search_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("find cafes near the office", 0, config,
+                          str(log), places_searches=25)
+    assert record["estimated_cost_usd"] == 0.8
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("find cafes near the office", 0, config,
+                     str(log), places_searches=25)
+
+
+def test_places_search_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "25", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="places_searches"):
+            router.route("fix the typo", 2000, config, str(log),
+                         places_searches=bad)
+        with pytest.raises(ValueError,
+                           match="places_searches"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               places_searches=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "32", True):
+        config["places_search_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="places_search_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_places_searches_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--places-searches", "25",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "places searches: 25 " \
+        "($0.8000 in places search fees)" in out.stdout
+    assert "estimated cost: $0.8015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("find cafes near the office\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--places-searches", "25",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "places searches: 50 " \
+        "($1.6000 in places search fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["places_searches"] == 50
+    assert summary["places_search_cost_usd"] == 1.6
+    assert router.summarise([])["places_searches"] == 0
