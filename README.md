@@ -782,6 +782,21 @@ estimated cost: $0.8015
 
 The rate is `proxy_price_per_gb_usd` in `router.json` (8 by default; set your provider's per-GB rate at your volume, or `null`/`0` if traffic is direct, on a flat-rate datacentre proxy, or proxied another way). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline moves the same traffic, so the saving still measures routing alone, and proxy and browser fees stack when a hosted browser session runs through a residential proxy. The log records `proxy_gb` and `proxy_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals proxy traffic and its fees.
 
+### Meeting bot fees
+
+A meeting notetaker agent pays a bot to join and record the call by the hour, apart from the chat tokens summarising it and apart from transcribing the recording: Recall.ai lists $0.50 per recording hour pay as you go for its Meeting Bot API, prorated to the second, with built-in transcription $0.15 an hour on top, and eligible startups pay $0.25 an hour for their first 10,000 hours. An hour-long meeting can cost more to record than to summarise, and fractional minutes bill pro rata. Count minutes the bot records, not participants on the call, with `--meeting-bot-minutes`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --meeting-bot-minutes 96
+```
+
+```text
+meeting bot: 96.0 minutes ($0.8000 in meeting bot fees)
+estimated cost: $0.8015
+```
+
+The rate is `meeting_bot_price_per_hour_usd` in `router.json` (0.5 by default; set your provider's per-hour rate, or `null`/`0` if recording is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline records the same meeting, so the saving still measures routing alone, and meeting bot and transcription fees stack when a task records a call and then transcribes it. The log records `meeting_bot_minutes` and `meeting_bot_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals meeting bot minutes and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -965,7 +980,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-361 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+367 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
