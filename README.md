@@ -737,6 +737,21 @@ estimated cost: $1.0015
 
 The rate is `directions_price_per_1k_usd` in `router.json` (5 by default; set your provider's per-1,000 rate, or `null`/`0` if routing is free or done another way; if you are still inside a free allowance, set it to `0` until you pass it). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline requests the same routes, so the saving still measures routing alone, and directions and geocoding fees stack when a task geocodes addresses and then routes between them. The log records `directions_requests` and `directions_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals directions requests and their fees.
 
+### Places search fees
+
+A local-business or trip agent that searches for places pays per places search, apart from the chat tokens driving it and apart from geocoding or routing to what it finds: Google Places Text Search and Nearby Search Pro list $32 per 1,000 requests after 5,000 free a month, and asking for Enterprise fields such as phone, website or rating raises it to $35 per 1,000, or $40 with reviews, after 1,000 free. Count search requests made, not places returned (one search can return up to 20), with `--places-searches`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --places-searches 25
+```
+
+```text
+places searches: 25 ($0.8000 in places search fees)
+estimated cost: $0.8015
+```
+
+The rate is `places_search_price_per_1k_usd` in `router.json` (32 by default; set your provider's per-1,000 rate, or `null`/`0` if searching is free or done another way; if you are still inside a free allowance, set it to `0` until you pass it). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline searches the same places, so the saving still measures routing alone, and places search and directions fees stack when a task finds places and then routes to them. The log records `places_searches` and `places_search_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals places searches and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -920,7 +935,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-343 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+349 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
