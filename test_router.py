@@ -5943,3 +5943,117 @@ def test_cli_places_searches_batch_and_stats(tmp_path):
     assert summary["places_searches"] == 50
     assert summary["places_search_cost_usd"] == 1.6
     assert router.summarise([])["places_searches"] == 0
+
+
+def test_estimate_cost_phone_lookup_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 100 phone
+    # lookups at $0.008 each adds $0.80.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        phone_lookups=100) == 0.8015
+    assert router.phone_lookup_cost(config, 1000) == 8.0
+    assert router.phone_lookup_cost(config, 0) == 0.0
+    assert router.phone_lookup_cost(config, None) == 0.0
+    # A cheaper lookup lane can say so.
+    config["phone_lookup_price_per_lookup_usd"] = 0.004
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        phone_lookups=100) == 0.4015
+    for free in (None, 0):
+        config["phone_lookup_price_per_lookup_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            phone_lookups=100) == 0.0015
+    del config["phone_lookup_price_per_lookup_usd"]
+    assert router.phone_lookup_cost(config, 100) == 0.8
+
+
+def test_phone_lookup_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        phone_lookups=100) == 0.80075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        phone_lookups=100) == 0.803
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        phone_lookups=100) == 0.80165
+    # The phone lookup fee stacks with SMS:
+    # 100 SMS segments at $0.0083 adds $0.83.
+    assert router.estimate_cost(
+        "cheap", 2000, config, sms_segments=100,
+        phone_lookups=100) == 1.6315
+
+
+def test_route_phone_lookups_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), phone_lookups=100)
+    assert record["phone_lookups"] == 100
+    assert record["phone_lookup_cost_usd"] == 0.8
+    assert record["estimated_cost_usd"] == 0.8015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "phone_lookups" not in plain
+
+
+def test_phone_lookup_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("check these numbers", 0, config,
+                          str(log), phone_lookups=100)
+    assert record["estimated_cost_usd"] == 0.8
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("check these numbers", 0, config,
+                     str(log), phone_lookups=100)
+
+
+def test_phone_lookup_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "100", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="phone_lookups"):
+            router.route("fix the typo", 2000, config, str(log),
+                         phone_lookups=bad)
+        with pytest.raises(ValueError,
+                           match="phone_lookups"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               phone_lookups=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.008", True):
+        config["phone_lookup_price_per_lookup_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="phone_lookup_price_per_lookup"):
+            router.validate_config(config)
+
+
+def test_cli_phone_lookups_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--phone-lookups", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "phone lookups: 100 " \
+        "($0.8000 in phone lookup fees)" in out.stdout
+    assert "estimated cost: $0.8015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("check these numbers\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--phone-lookups", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "phone lookups: 200 " \
+        "($1.6000 in phone lookup fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["phone_lookups"] == 200
+    assert summary["phone_lookup_cost_usd"] == 1.6
+    assert router.summarise([])["phone_lookups"] == 0
