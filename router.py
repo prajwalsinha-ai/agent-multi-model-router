@@ -428,6 +428,17 @@ def default_config():
         # null or 0 if searching is free, in a free
         # allowance, or done another way.
         "places_search_price_per_1k_usd": 32.0,
+        # An outreach or signup agent that checks a
+        # phone number before texting or calling it
+        # pays per paid lookup, apart from chat tokens
+        # and apart from the message or code itself:
+        # Twilio Lookup line type intelligence (line
+        # type and carrier) lists $0.008 per request,
+        # while basic format/validity lookup is free
+        # and extra packages (caller name, line
+        # status) bill on top. Set to null or 0 if
+        # lookups are free or done another way.
+        "phone_lookup_price_per_lookup_usd": 0.008,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -894,6 +905,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "places_search_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    phone_lookup_price = config.get(
+        "phone_lookup_price_per_lookup_usd", 0.008)
+    if phone_lookup_price is not None and (
+        isinstance(phone_lookup_price, bool)
+        or not isinstance(phone_lookup_price, (int, float))
+        or phone_lookup_price < 0
+    ):
+        raise ValueError(
+            "phone_lookup_price_per_lookup_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1706,6 +1728,29 @@ def places_search_cost(config, places_searches):
     return round(places_searches * price / 1000, 6)
 
 
+def phone_lookup_cost(config, phone_lookups):
+    """Per-lookup fee for phone number lookups, in USD.
+
+    Missing price means the usual $0.008 per lookup
+    (Twilio Lookup line type intelligence lists
+    $0.008 per request for line type and carrier;
+    basic format/validity lookup is free, and extra
+    packages such as caller name at $0.01 or line
+    status at $0.007 bill on top per request); null
+    means lookups carry no fee. Count paid lookups
+    made, not numbers that pass a free validity
+    check, and not messages or codes sent to them.
+    It runs on the carrier-data platform, so neither
+    the batch lane, service tier nor data residency
+    changes it.
+    """
+    price = config.get(
+        "phone_lookup_price_per_lookup_usd", 0.008)
+    if not phone_lookups or not price:
+        return 0.0
+    return round(phone_lookups * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -1925,7 +1970,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           address_validations=None,
           email_verifications=None,
           directions_requests=None,
-          places_searches=None):
+          places_searches=None,
+          phone_lookups=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2169,6 +2215,12 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     places found, owed with unknown chat tokens,
     unchanged by batch lane, service tier and data
     residency, and stacks with the directions fee.
+    phone_lookups adds the per-lookup phone lookup fee
+    (see phone_lookup_cost): each paid lookup bills
+    flat apart from any message or code sent to the
+    number, owed with unknown chat tokens, unchanged
+    by batch lane, service tier and data residency,
+    and stacks with the SMS and OTP fees.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2254,7 +2306,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + directions_cost(
                      config, directions_requests)
                  + places_search_cost(
-                     config, places_searches), 6)
+                     config, places_searches)
+                 + phone_lookup_cost(
+                     config, phone_lookups), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2381,7 +2435,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + directions_cost(
                      config, directions_requests)
                  + places_search_cost(
-                     config, places_searches), 6)
+                     config, places_searches)
+                 + phone_lookup_cost(
+                     config, phone_lookups), 6)
 
 
 def month_spent(records, now=None):
@@ -2435,7 +2491,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           address_validations=None,
           email_verifications=None,
           directions_requests=None,
-          places_searches=None):
+          places_searches=None,
+          phone_lookups=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -2776,6 +2833,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     budget treatment as the search fees. The log
     records "places_searches" and
     "places_search_cost_usd".
+    phone_lookups: paid phone number lookups this
+    task will make, priced at
+    phone_lookup_price_per_lookup_usd ($0.008 per
+    lookup by default) on top of the token cost,
+    with the same baseline and budget treatment as
+    the search fees. The log records
+    "phone_lookups" and "phone_lookup_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3042,6 +3106,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     ):
         raise ValueError(
             "places_searches must be a "
+            "non-negative whole number"
+        )
+    if phone_lookups is not None and (
+        isinstance(phone_lookups, bool)
+        or not isinstance(phone_lookups, int)
+        or phone_lookups < 0
+    ):
+        raise ValueError(
+            "phone_lookups must be a "
             "non-negative whole number"
         )
     if code_execution_minutes is not None and (
@@ -3313,7 +3386,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          directions_requests=(
                              directions_requests),
                          places_searches=(
-                             places_searches))
+                             places_searches),
+                         phone_lookups=(
+                             phone_lookups))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3383,7 +3458,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          directions_requests=(
                              directions_requests),
                          places_searches=(
-                             places_searches))
+                             places_searches),
+                         phone_lookups=(
+                             phone_lookups))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3620,6 +3697,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["places_search_cost_usd"] = (
             places_search_cost(
                 config, places_searches))
+    if phone_lookups is not None:
+        record["phone_lookups"] = phone_lookups
+        record["phone_lookup_cost_usd"] = (
+            phone_lookup_cost(
+                config, phone_lookups))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -3684,7 +3766,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           address_validations=None,
           email_verifications=None,
           directions_requests=None,
-          places_searches=None):
+          places_searches=None,
+          phone_lookups=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -3980,6 +4063,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "places_searches must be a "
             "non-negative whole number"
         )
+    if phone_lookups is not None and (
+        isinstance(phone_lookups, bool)
+        or not isinstance(phone_lookups, int)
+        or phone_lookups < 0
+    ):
+        raise ValueError(
+            "phone_lookups must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4142,7 +4234,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          directions_requests=(
                              directions_requests),
                          places_searches=(
-                             places_searches))
+                             places_searches),
+                         phone_lookups=(
+                             phone_lookups))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -4482,6 +4576,13 @@ def summarise(records):
             r.get("places_search_cost_usd", 0.0)
             for r in records
         ), 4),
+        "phone_lookups": sum(
+            r.get("phone_lookups", 0) for r in records
+        ),
+        "phone_lookup_cost_usd": round(sum(
+            r.get("phone_lookup_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4559,7 +4660,9 @@ def cmd_route(args):
                        directions_requests=(
                            args.directions_requests),
                        places_searches=(
-                           args.places_searches))
+                           args.places_searches),
+                       phone_lookups=(
+                           args.phone_lookups))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -4871,6 +4974,13 @@ def cmd_route(args):
             f"(${record['places_search_cost_usd']:.4f} in "
             "places search fees)"
         )
+    if record.get("phone_lookups"):
+        print(
+            "phone lookups: "
+            f"{record['phone_lookups']} "
+            f"(${record['phone_lookup_cost_usd']:.4f} in "
+            "phone lookup fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -4904,7 +5014,8 @@ def cmd_route(args):
             or record.get("address_validations")
             or record.get("email_verifications")
             or record.get("directions_requests")
-            or record.get("places_searches")):
+            or record.get("places_searches")
+            or record.get("phone_lookups")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -4999,7 +5110,9 @@ def cmd_route_batch(args):
                        directions_requests=(
                            args.directions_requests),
                        places_searches=(
-                           args.places_searches))
+                           args.places_searches),
+                       phone_lookups=(
+                           args.phone_lookups))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -5326,6 +5439,13 @@ def cmd_stats(args):
             f"{summary['places_searches']} "
             f"(${summary['places_search_cost_usd']:.4f} in "
             "places search fees)"
+        )
+    if summary.get("phone_lookups"):
+        print(
+            "phone lookups: "
+            f"{summary['phone_lookups']} "
+            f"(${summary['phone_lookup_cost_usd']:.4f} in "
+            "phone lookup fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -5831,6 +5951,15 @@ def main(argv=None):
                               "(places_search_price_"
                               "per_1k_usd, $32 "
                               "per 1,000 by default)")
+    p_route.add_argument("--phone-lookups", type=int,
+                         default=None,
+                         help="Paid phone number "
+                              "lookups this task "
+                              "will make, priced per "
+                              "lookup on top of chat "
+                              "tokens (phone_lookup_"
+                              "price_per_lookup_usd, "
+                              "$0.008 by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -6150,6 +6279,14 @@ def main(argv=None):
                               "priced per 1,000 on "
                               "top of chat tokens "
                               "($32 per 1,000 by "
+                              "default)")
+    p_batch.add_argument("--phone-lookups", type=int,
+                         default=None,
+                         help="Paid phone number "
+                              "lookups to make per "
+                              "task, priced per "
+                              "lookup on top of chat "
+                              "tokens ($0.008 by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
