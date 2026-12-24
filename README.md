@@ -842,6 +842,21 @@ estimated cost: $1.5015
 
 The rate is `weather_price_per_1k_usd` in `router.json` (1.5 by default; set your provider's per-1,000 rate at your volume, or `null`/`0` if calls are free). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline makes the same calls, so the saving still measures routing alone, and weather and geocoding fees stack when a place is looked up and then forecast. The log records `weather_calls` and `weather_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals weather calls and their fees.
 
+### Exchange-rate call fees
+
+A finance or invoicing agent that converts amounts through a hosted exchange-rate API pays per call, apart from the chat tokens planning around the conversion and apart from any weather check for the same trip: Open Exchange Rates lists Developer at $12 a month for 10,000 calls ($1.20 per 1,000) and Enterprise at $47 for 100,000 ($0.47 per 1,000). A thousand paid rate lookups can cost far more than the tokens, so count paid calls past any free allowance with `--fx-calls`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --fx-calls 1000
+```
+
+```text
+fx calls: 1000 ($1.2000 in fx fees)
+estimated cost: $1.2015
+```
+
+The rate is `fx_price_per_1k_usd` in `router.json` (1.2 by default; set your provider's per-1,000 rate at your volume, or `null`/`0` if calls are free). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline makes the same calls, so the saving still measures routing alone, and fx and weather fees stack when a trip is forecast and priced in another currency. The log records `fx_calls` and `fx_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals fx calls and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -1025,7 +1040,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-385 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+391 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
