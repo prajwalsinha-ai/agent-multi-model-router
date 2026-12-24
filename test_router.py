@@ -6520,3 +6520,118 @@ def test_cli_pdf_documents_batch_and_stats(tmp_path):
     assert summary["pdf_documents"] == 200
     assert summary["pdf_cost_usd"] == 1.56
     assert router.summarise([])["pdf_documents"] == 0
+
+
+def test_estimate_cost_weather_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1,000 paid
+    # weather calls at $1.50 per 1,000 adds $1.50.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        weather_calls=1000) == 1.5015
+    assert router.weather_cost(config, 1000) == 1.5
+    assert router.weather_cost(config, 0) == 0.0
+    assert router.weather_cost(config, None) == 0.0
+    # A cheaper weather plan can say so.
+    config["weather_price_per_1k_usd"] = 0.75
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        weather_calls=1000) == 0.7515
+    for free in (None, 0):
+        config["weather_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            weather_calls=1000) == 0.0015
+    del config["weather_price_per_1k_usd"]
+    assert router.weather_cost(config, 1000) == 1.5
+
+
+def test_weather_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        weather_calls=1000) == 1.50075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        weather_calls=1000) == 1.503
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        weather_calls=1000) == 1.50165
+    # The weather fee stacks with geocoding:
+    # 100 requests at $5 per 1,000 adds $0.50
+    # on top of the $1.50 of weather calls.
+    assert router.estimate_cost(
+        "cheap", 2000, config, geocoding_requests=100,
+        weather_calls=1000) == 2.0015
+
+
+def test_route_weather_calls_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), weather_calls=1000)
+    assert record["weather_calls"] == 1000
+    assert record["weather_cost_usd"] == 1.5
+    assert record["estimated_cost_usd"] == 1.5015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "weather_calls" not in plain
+
+
+def test_weather_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("check tomorrow's forecast", 0, config,
+                          str(log), weather_calls=1000)
+    assert record["estimated_cost_usd"] == 1.5
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 1.0
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("check tomorrow's forecast", 0, config,
+                     str(log), weather_calls=1000)
+
+
+def test_weather_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "1000", True):
+        with pytest.raises(ValueError,
+                           match="weather_calls"):
+            router.route("fix the typo", 2000, config, str(log),
+                         weather_calls=bad)
+        with pytest.raises(ValueError,
+                           match="weather_calls"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               weather_calls=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "1.5", True):
+        config["weather_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="weather_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_weather_calls_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--weather-calls", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "weather calls: 1000 " \
+        "($1.5000 in weather fees)" in out.stdout
+    assert "estimated cost: $1.5015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("check the forecast\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--weather-calls", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "weather calls: 2000 " \
+        "($3.0000 in weather fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["weather_calls"] == 2000
+    assert summary["weather_cost_usd"] == 3.0
+    assert router.summarise([])["weather_calls"] == 0
