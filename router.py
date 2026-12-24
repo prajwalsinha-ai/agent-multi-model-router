@@ -489,6 +489,16 @@ def default_config():
         # paid calls past any free allowance. Set
         # to null or 0 if calls are free.
         "weather_price_per_1k_usd": 1.5,
+        # A finance or invoicing agent that converts
+        # amounts through a hosted exchange-rate API
+        # pays per call, apart from chat tokens and
+        # weather checks: Open Exchange Rates lists
+        # Developer at $12 a month for 10,000 calls
+        # ($1.20 per 1,000), Enterprise $47 for
+        # 100,000 ($0.47 per 1,000). Count paid calls
+        # past any free allowance. Set to null or 0
+        # if calls are free.
+        "fx_price_per_1k_usd": 1.2,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1021,6 +1031,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "weather_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    fx_price = config.get(
+        "fx_price_per_1k_usd", 1.2)
+    if fx_price is not None and (
+        isinstance(fx_price, bool)
+        or not isinstance(fx_price, (int, float))
+        or fx_price < 0
+    ):
+        raise ValueError(
+            "fx_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1962,6 +1983,26 @@ def weather_cost(config, weather_calls):
     return round(weather_calls * price / 1000, 6)
 
 
+def fx_cost(config, fx_calls):
+    """Per-call fee for hosted exchange rates, in USD.
+
+    Missing price means the usual $1.20 per 1,000
+    calls (Open Exchange Rates lists Developer at
+    $12 a month for 10,000 calls, Enterprise $47
+    for 100,000); null means calls carry no fee.
+    Count paid calls past any free allowance, not
+    amounts converted from one rate. It runs on
+    the rates platform, so neither the batch
+    lane, service tier nor data residency
+    changes it.
+    """
+    price = config.get(
+        "fx_price_per_1k_usd", 1.2)
+    if not fx_calls or not price:
+        return 0.0
+    return round(fx_calls * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2187,7 +2228,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           meeting_bot_minutes=None,
           screenshot_captures=None,
           pdf_documents=None,
-          weather_calls=None):
+          weather_calls=None,
+          fx_calls=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2472,6 +2514,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service tier and
     data residency, and stacks with the
     geocoding fee.
+    fx_calls adds the per-call exchange-rate
+    fee (see fx_cost): each paid call bills
+    flat apart from any weather check for the
+    same trip or invoice, owed with unknown
+    chat tokens, unchanged by batch lane,
+    service tier and data residency, and
+    stacks with the weather fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2569,7 +2618,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + pdf_cost(
                      config, pdf_documents)
                  + weather_cost(
-                     config, weather_calls), 6)
+                     config, weather_calls)
+                 + fx_cost(
+                     config, fx_calls), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2708,7 +2759,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + pdf_cost(
                      config, pdf_documents)
                  + weather_cost(
-                     config, weather_calls), 6)
+                     config, weather_calls)
+                 + fx_cost(
+                     config, fx_calls), 6)
 
 
 def month_spent(records, now=None):
@@ -2768,7 +2821,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           meeting_bot_minutes=None,
           screenshot_captures=None,
           pdf_documents=None,
-          weather_calls=None):
+          weather_calls=None,
+          fx_calls=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3155,6 +3209,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     treatment as the search fees. The log
     records "weather_calls" and
     "weather_cost_usd".
+    fx_calls: paid hosted exchange-rate API
+    calls this task will make, priced at
+    fx_price_per_1k_usd ($1.20 per 1,000
+    calls by default) on top of the token
+    cost, with the same baseline and budget
+    treatment as the search fees. The log
+    records "fx_calls" and
+    "fx_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3475,6 +3537,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "weather_calls must be a "
             "non-negative whole number"
         )
+    if fx_calls is not None and (
+        isinstance(fx_calls, bool)
+        or not isinstance(fx_calls, int)
+        or fx_calls < 0
+    ):
+        raise ValueError(
+            "fx_calls must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3751,7 +3822,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          meeting_bot_minutes=meeting_bot_minutes,
                          screenshot_captures=screenshot_captures,
                          pdf_documents=pdf_documents,
-                          weather_calls=weather_calls)
+                          weather_calls=weather_calls,
+                          fx_calls=fx_calls)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3828,7 +3900,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          meeting_bot_minutes=meeting_bot_minutes,
                          screenshot_captures=screenshot_captures,
                          pdf_documents=pdf_documents,
-                          weather_calls=weather_calls)
+                          weather_calls=weather_calls,
+                          fx_calls=fx_calls)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4095,6 +4168,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["weather_cost_usd"] = (
             weather_cost(
                 config, weather_calls))
+    if fx_calls is not None:
+        record["fx_calls"] = fx_calls
+        record["fx_cost_usd"] = (
+            fx_cost(
+                config, fx_calls))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4165,7 +4243,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           meeting_bot_minutes=None,
           screenshot_captures=None,
           pdf_documents=None,
-          weather_calls=None):
+          weather_calls=None,
+          fx_calls=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -4513,6 +4592,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "weather_calls must be a "
             "non-negative whole number"
         )
+    if fx_calls is not None and (
+        isinstance(fx_calls, bool)
+        or not isinstance(fx_calls, int)
+        or fx_calls < 0
+    ):
+        raise ValueError(
+            "fx_calls must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4682,7 +4770,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          meeting_bot_minutes=meeting_bot_minutes,
                          screenshot_captures=screenshot_captures,
                          pdf_documents=pdf_documents,
-                          weather_calls=weather_calls)
+                          weather_calls=weather_calls,
+                          fx_calls=fx_calls)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -5064,6 +5153,13 @@ def summarise(records):
             r.get("weather_cost_usd", 0.0)
             for r in records
         ), 4),
+        "fx_calls": sum(
+            r.get("fx_calls", 0) for r in records
+        ),
+        "fx_cost_usd": round(sum(
+            r.get("fx_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -5151,7 +5247,9 @@ def cmd_route(args):
                        pdf_documents=(
                            args.pdf_documents),
                        weather_calls=(
-                           args.weather_calls))
+                           args.weather_calls),
+                       fx_calls=(
+                           args.fx_calls))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -5505,6 +5603,13 @@ def cmd_route(args):
             f"(${record['weather_cost_usd']:.4f} in "
             "weather fees)"
         )
+    if record.get("fx_calls"):
+        print(
+            "fx calls: "
+            f"{record['fx_calls']} "
+            f"(${record['fx_cost_usd']:.4f} in "
+            "fx fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -5544,7 +5649,8 @@ def cmd_route(args):
             or record.get("meeting_bot_minutes")
             or record.get("screenshot_captures")
             or record.get("pdf_documents")
-            or record.get("weather_calls")):
+            or record.get("weather_calls")
+            or record.get("fx_calls")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -5649,7 +5755,9 @@ def cmd_route_batch(args):
                        pdf_documents=(
                            args.pdf_documents),
                        weather_calls=(
-                           args.weather_calls))
+                           args.weather_calls),
+                       fx_calls=(
+                           args.fx_calls))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -6018,6 +6126,13 @@ def cmd_stats(args):
             f"{summary['weather_calls']} "
             f"(${summary['weather_cost_usd']:.4f} in "
             "weather fees)"
+        )
+    if summary.get("fx_calls"):
+        print(
+            "fx calls: "
+            f"{summary['fx_calls']} "
+            f"(${summary['fx_cost_usd']:.4f} in "
+            "fx fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -6582,6 +6697,16 @@ def main(argv=None):
                               "price_per_1k_usd, "
                               "$1.50 per 1,000 by "
                               "default)")
+    p_route.add_argument("--fx-calls", type=int,
+                         default=None,
+                         help="Paid hosted exchange-"
+                              "rate API calls this "
+                              "task will make, priced "
+                              "per 1,000 on top of "
+                              "chat tokens (fx_"
+                              "price_per_1k_usd, "
+                              "$1.20 per 1,000 by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -6951,6 +7076,14 @@ def main(argv=None):
                               "on top of chat tokens "
                               "($1.50 per 1,000 by "
                               "default)")
+    p_batch.add_argument("--fx-calls", type=int,
+                         default=None,
+                         help="Paid hosted exchange-"
+                              "rate API calls to make "
+                              "per task, priced per "
+                              "1,000 on top of chat "
+                              "tokens ($1.20 per "
+                              "1,000 by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
