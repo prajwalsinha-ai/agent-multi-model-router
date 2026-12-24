@@ -6289,3 +6289,119 @@ def test_cli_meeting_bot_minutes_batch_and_stats(tmp_path):
     assert summary["meeting_bot_minutes"] == 192
     assert summary["meeting_bot_cost_usd"] == 1.6
     assert router.summarise([])["meeting_bot_minutes"] == 0
+
+
+def test_estimate_cost_screenshot_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 100 hosted
+    # screenshot captures at $8.50 per 1,000 adds
+    # $0.85.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        screenshot_captures=100) == 0.8515
+    assert router.screenshot_cost(config, 1000) == 8.5
+    assert router.screenshot_cost(config, 0) == 0.0
+    assert router.screenshot_cost(config, None) == 0.0
+    # A cheaper capture plan can say so.
+    config["screenshot_price_per_1k_usd"] = 5.18
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        screenshot_captures=100) == 0.5195
+    for free in (None, 0):
+        config["screenshot_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            screenshot_captures=100) == 0.0015
+    del config["screenshot_price_per_1k_usd"]
+    assert router.screenshot_cost(config, 100) == 0.85
+
+
+def test_screenshot_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        screenshot_captures=100) == 0.85075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        screenshot_captures=100) == 0.853
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        screenshot_captures=100) == 0.85165
+    # The screenshot fee stacks with browser time:
+    # 30 hosted browser minutes at $0.10 an hour
+    # adds $0.05 on top of the $0.85 of captures.
+    assert router.estimate_cost(
+        "cheap", 2000, config, browser_minutes=30,
+        screenshot_captures=100) == 0.9015
+
+
+def test_route_screenshot_captures_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), screenshot_captures=100)
+    assert record["screenshot_captures"] == 100
+    assert record["screenshot_cost_usd"] == 0.85
+    assert record["estimated_cost_usd"] == 0.8515
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "screenshot_captures" not in plain
+
+
+def test_screenshot_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("check these pages visually", 0, config,
+                          str(log), screenshot_captures=100)
+    assert record["estimated_cost_usd"] == 0.85
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("check these pages visually", 0, config,
+                     str(log), screenshot_captures=100)
+
+
+def test_screenshot_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "100", True):
+        with pytest.raises(ValueError,
+                           match="screenshot_captures"):
+            router.route("fix the typo", 2000, config, str(log),
+                         screenshot_captures=bad)
+        with pytest.raises(ValueError,
+                           match="screenshot_captures"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               screenshot_captures=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "8.5", True):
+        config["screenshot_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="screenshot_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_screenshot_captures_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--screenshot-captures", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "screenshot captures: 100 " \
+        "($0.8500 in screenshot fees)" in out.stdout
+    assert "estimated cost: $0.8515" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("check this page visually\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--screenshot-captures", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "screenshot captures: 200 " \
+        "($1.7000 in screenshot fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["screenshot_captures"] == 200
+    assert summary["screenshot_cost_usd"] == 1.7
+    assert router.summarise([])["screenshot_captures"] == 0
