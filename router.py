@@ -470,6 +470,16 @@ def default_config():
         # ($9.80 per 1,000). Set to null or 0 if
         # captures are free or taken locally.
         "screenshot_price_per_1k_usd": 8.5,
+        # A report or invoice agent that renders
+        # PDFs through a hosted HTML-to-PDF API
+        # pays per document, apart from chat tokens
+        # and apart from screenshots of the pages:
+        # PDFShift Growth lists $39 a month for
+        # 5,000 credits ($7.80 per 1,000, one credit
+        # per document up to 5 MB of output),
+        # Starter $9 for 500. Set to null or 0 if
+        # rendering is free or self-hosted.
+        "pdf_price_per_1k_usd": 7.8,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -980,6 +990,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "screenshot_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    pdf_price = config.get(
+        "pdf_price_per_1k_usd", 7.8)
+    if pdf_price is not None and (
+        isinstance(pdf_price, bool)
+        or not isinstance(pdf_price, (int, float))
+        or pdf_price < 0
+    ):
+        raise ValueError(
+            "pdf_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -1880,6 +1901,27 @@ def screenshot_cost(config, screenshot_captures):
     return round(screenshot_captures * price / 1000, 6)
 
 
+def pdf_cost(config, pdf_documents):
+    """Per-document fee for hosted PDF rendering, in USD.
+
+    Missing price means the usual $7.80 per 1,000
+    documents (PDFShift Growth lists $39 a month
+    for 5,000 credits, one credit per document up
+    to 5 MB of output; Starter lists $9 for 500);
+    null means rendering carries no fee. Count
+    documents rendered, not pages in them or
+    screenshots captured of the same pages. It
+    runs on the rendering platform, so neither
+    the batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "pdf_price_per_1k_usd", 7.8)
+    if not pdf_documents or not price:
+        return 0.0
+    return round(pdf_documents * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2103,7 +2145,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           phone_lookups=None,
           proxy_gb=None,
           meeting_bot_minutes=None,
-          screenshot_captures=None):
+          screenshot_captures=None,
+          pdf_documents=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2374,6 +2417,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     owed with unknown chat tokens, unchanged by
     batch lane, service tier and data residency,
     and stacks with the browser fee.
+    pdf_documents adds the per-document PDF
+    rendering fee (see pdf_cost): each document
+    rendered bills flat apart from any screenshot
+    captures of the same pages, owed with unknown
+    chat tokens, unchanged by batch lane, service
+    tier and data residency, and stacks with the
+    screenshot fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2467,7 +2517,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + meeting_bot_cost(
                      config, meeting_bot_minutes)
                  + screenshot_cost(
-                     config, screenshot_captures), 6)
+                     config, screenshot_captures)
+                 + pdf_cost(
+                     config, pdf_documents), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2602,7 +2654,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + meeting_bot_cost(
                      config, meeting_bot_minutes)
                  + screenshot_cost(
-                     config, screenshot_captures), 6)
+                     config, screenshot_captures)
+                 + pdf_cost(
+                     config, pdf_documents), 6)
 
 
 def month_spent(records, now=None):
@@ -2660,7 +2714,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           phone_lookups=None,
           proxy_gb=None,
           meeting_bot_minutes=None,
-          screenshot_captures=None):
+          screenshot_captures=None,
+          pdf_documents=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3031,6 +3086,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     treatment as the search fees. The log
     records "screenshot_captures" and
     "screenshot_cost_usd".
+    pdf_documents: hosted PDF documents this
+    task will render, priced at
+    pdf_price_per_1k_usd ($7.80 per 1,000
+    documents by default) on top of the token
+    cost, with the same baseline and budget
+    treatment as the search fees. The log
+    records "pdf_documents" and
+    "pdf_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3333,6 +3396,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "screenshot_captures must be a "
             "non-negative whole number"
         )
+    if pdf_documents is not None and (
+        isinstance(pdf_documents, bool)
+        or not isinstance(pdf_documents, int)
+        or pdf_documents < 0
+    ):
+        raise ValueError(
+            "pdf_documents must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3607,7 +3679,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                              phone_lookups),
                          proxy_gb=proxy_gb,
                          meeting_bot_minutes=meeting_bot_minutes,
-                         screenshot_captures=screenshot_captures)
+                         screenshot_captures=screenshot_captures,
+                         pdf_documents=pdf_documents)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3682,7 +3755,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                              phone_lookups),
                          proxy_gb=proxy_gb,
                          meeting_bot_minutes=meeting_bot_minutes,
-                         screenshot_captures=screenshot_captures)
+                         screenshot_captures=screenshot_captures,
+                         pdf_documents=pdf_documents)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -3939,6 +4013,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["screenshot_cost_usd"] = (
             screenshot_cost(
                 config, screenshot_captures))
+    if pdf_documents is not None:
+        record["pdf_documents"] = pdf_documents
+        record["pdf_cost_usd"] = (
+            pdf_cost(
+                config, pdf_documents))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4007,7 +4086,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           phone_lookups=None,
           proxy_gb=None,
           meeting_bot_minutes=None,
-          screenshot_captures=None):
+          screenshot_captures=None,
+          pdf_documents=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -4337,6 +4417,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "screenshot_captures must be a "
             "non-negative whole number"
         )
+    if pdf_documents is not None and (
+        isinstance(pdf_documents, bool)
+        or not isinstance(pdf_documents, int)
+        or pdf_documents < 0
+    ):
+        raise ValueError(
+            "pdf_documents must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4504,7 +4593,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                              phone_lookups),
                          proxy_gb=proxy_gb,
                          meeting_bot_minutes=meeting_bot_minutes,
-                         screenshot_captures=screenshot_captures)
+                         screenshot_captures=screenshot_captures,
+                         pdf_documents=pdf_documents)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -4872,6 +4962,13 @@ def summarise(records):
             r.get("screenshot_cost_usd", 0.0)
             for r in records
         ), 4),
+        "pdf_documents": sum(
+            r.get("pdf_documents", 0) for r in records
+        ),
+        "pdf_cost_usd": round(sum(
+            r.get("pdf_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -4955,7 +5052,9 @@ def cmd_route(args):
                        proxy_gb=args.proxy_gb,
                        meeting_bot_minutes=args.meeting_bot_minutes,
                        screenshot_captures=(
-                           args.screenshot_captures))
+                           args.screenshot_captures),
+                       pdf_documents=(
+                           args.pdf_documents))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -5295,6 +5394,13 @@ def cmd_route(args):
             f"(${record['screenshot_cost_usd']:.4f} in "
             "screenshot fees)"
         )
+    if record.get("pdf_documents"):
+        print(
+            "pdf documents: "
+            f"{record['pdf_documents']} "
+            f"(${record['pdf_cost_usd']:.4f} in "
+            "pdf fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -5332,7 +5438,8 @@ def cmd_route(args):
             or record.get("phone_lookups")
             or record.get("proxy_gb")
             or record.get("meeting_bot_minutes")
-            or record.get("screenshot_captures")):
+            or record.get("screenshot_captures")
+            or record.get("pdf_documents")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -5433,7 +5540,9 @@ def cmd_route_batch(args):
                        proxy_gb=args.proxy_gb,
                        meeting_bot_minutes=args.meeting_bot_minutes,
                        screenshot_captures=(
-                           args.screenshot_captures))
+                           args.screenshot_captures),
+                       pdf_documents=(
+                           args.pdf_documents))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -5788,6 +5897,13 @@ def cmd_stats(args):
             f"{summary['screenshot_captures']} "
             f"(${summary['screenshot_cost_usd']:.4f} in "
             "screenshot fees)"
+        )
+    if summary.get("pdf_documents"):
+        print(
+            "pdf documents: "
+            f"{summary['pdf_documents']} "
+            f"(${summary['pdf_cost_usd']:.4f} in "
+            "pdf fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -6332,6 +6448,16 @@ def main(argv=None):
                               "price_per_1k_usd, "
                               "$8.50 per 1,000 by "
                               "default)")
+    p_route.add_argument("--pdf-documents", type=int,
+                         default=None,
+                         help="Hosted PDF documents "
+                              "this task will "
+                              "render, priced per "
+                              "1,000 on top of chat "
+                              "tokens (pdf_"
+                              "price_per_1k_usd, "
+                              "$7.80 per 1,000 by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -6684,6 +6810,14 @@ def main(argv=None):
                               "priced per 1,000 on "
                               "top of chat tokens "
                               "($8.50 per 1,000 by "
+                              "default)")
+    p_batch.add_argument("--pdf-documents", type=int,
+                         default=None,
+                         help="Hosted PDF documents "
+                              "to render per task, "
+                              "priced per 1,000 on "
+                              "top of chat tokens "
+                              "($7.80 per 1,000 by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
