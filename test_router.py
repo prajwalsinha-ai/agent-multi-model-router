@@ -6405,3 +6405,118 @@ def test_cli_screenshot_captures_batch_and_stats(tmp_path):
     assert summary["screenshot_captures"] == 200
     assert summary["screenshot_cost_usd"] == 1.7
     assert router.summarise([])["screenshot_captures"] == 0
+
+
+def test_estimate_cost_pdf_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 100 hosted
+    # PDF documents at $7.80 per 1,000 adds $0.78.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        pdf_documents=100) == 0.7815
+    assert router.pdf_cost(config, 1000) == 7.8
+    assert router.pdf_cost(config, 0) == 0.0
+    assert router.pdf_cost(config, None) == 0.0
+    # A cheaper rendering plan can say so.
+    config["pdf_price_per_1k_usd"] = 3.96
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        pdf_documents=100) == 0.3975
+    for free in (None, 0):
+        config["pdf_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            pdf_documents=100) == 0.0015
+    del config["pdf_price_per_1k_usd"]
+    assert router.pdf_cost(config, 100) == 0.78
+
+
+def test_pdf_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        pdf_documents=100) == 0.78075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        pdf_documents=100) == 0.783
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        pdf_documents=100) == 0.78165
+    # The PDF fee stacks with screenshot captures:
+    # 100 captures at $8.50 per 1,000 adds $0.85
+    # on top of the $0.78 of documents.
+    assert router.estimate_cost(
+        "cheap", 2000, config, screenshot_captures=100,
+        pdf_documents=100) == 1.6315
+
+
+def test_route_pdf_documents_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), pdf_documents=100)
+    assert record["pdf_documents"] == 100
+    assert record["pdf_cost_usd"] == 0.78
+    assert record["estimated_cost_usd"] == 0.7815
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "pdf_documents" not in plain
+
+
+def test_pdf_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("render these invoices", 0, config,
+                          str(log), pdf_documents=100)
+    assert record["estimated_cost_usd"] == 0.78
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("render these invoices", 0, config,
+                     str(log), pdf_documents=100)
+
+
+def test_pdf_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "100", True):
+        with pytest.raises(ValueError,
+                           match="pdf_documents"):
+            router.route("fix the typo", 2000, config, str(log),
+                         pdf_documents=bad)
+        with pytest.raises(ValueError,
+                           match="pdf_documents"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               pdf_documents=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "7.8", True):
+        config["pdf_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="pdf_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_pdf_documents_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--pdf-documents", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "pdf documents: 100 " \
+        "($0.7800 in pdf fees)" in out.stdout
+    assert "estimated cost: $0.7815" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("render this invoice\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--pdf-documents", "100",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "pdf documents: 200 " \
+        "($1.5600 in pdf fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["pdf_documents"] == 200
+    assert summary["pdf_cost_usd"] == 1.56
+    assert router.summarise([])["pdf_documents"] == 0
