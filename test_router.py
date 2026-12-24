@@ -6635,3 +6635,118 @@ def test_cli_weather_calls_batch_and_stats(tmp_path):
     assert summary["weather_calls"] == 2000
     assert summary["weather_cost_usd"] == 3.0
     assert router.summarise([])["weather_calls"] == 0
+
+
+def test_estimate_cost_fx_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1,000 paid
+    # exchange-rate calls at $1.20 per 1,000 adds $1.20.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        fx_calls=1000) == 1.2015
+    assert router.fx_cost(config, 1000) == 1.2
+    assert router.fx_cost(config, 0) == 0.0
+    assert router.fx_cost(config, None) == 0.0
+    # A cheaper rates plan can say so.
+    config["fx_price_per_1k_usd"] = 0.6
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        fx_calls=1000) == 0.6015
+    for free in (None, 0):
+        config["fx_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            fx_calls=1000) == 0.0015
+    del config["fx_price_per_1k_usd"]
+    assert router.fx_cost(config, 1000) == 1.2
+
+
+def test_fx_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        fx_calls=1000) == 1.20075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        fx_calls=1000) == 1.203
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        fx_calls=1000) == 1.20165
+    # The fx fee stacks with weather calls:
+    # 1,000 at $1.50 per 1,000 adds $1.50
+    # on top of the $1.20 of fx calls.
+    assert router.estimate_cost(
+        "cheap", 2000, config, weather_calls=1000,
+        fx_calls=1000) == 2.7015
+
+
+def test_route_fx_calls_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), fx_calls=1000)
+    assert record["fx_calls"] == 1000
+    assert record["fx_cost_usd"] == 1.2
+    assert record["estimated_cost_usd"] == 1.2015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "fx_calls" not in plain
+
+
+def test_fx_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("convert the invoice total", 0, config,
+                          str(log), fx_calls=1000)
+    assert record["estimated_cost_usd"] == 1.2
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 1.0
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("convert the invoice total", 0, config,
+                     str(log), fx_calls=1000)
+
+
+def test_fx_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "1000", True):
+        with pytest.raises(ValueError,
+                           match="fx_calls"):
+            router.route("fix the typo", 2000, config, str(log),
+                         fx_calls=bad)
+        with pytest.raises(ValueError,
+                           match="fx_calls"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               fx_calls=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "1.2", True):
+        config["fx_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="fx_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_fx_calls_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--fx-calls", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "fx calls: 1000 " \
+        "($1.2000 in fx fees)" in out.stdout
+    assert "estimated cost: $1.2015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("convert the invoice total\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--fx-calls", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "fx calls: 2000 " \
+        "($2.4000 in fx fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["fx_calls"] == 2000
+    assert summary["fx_cost_usd"] == 2.4
+    assert router.summarise([])["fx_calls"] == 0
