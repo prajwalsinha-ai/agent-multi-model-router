@@ -797,6 +797,21 @@ estimated cost: $0.8015
 
 The rate is `meeting_bot_price_per_hour_usd` in `router.json` (0.5 by default; set your provider's per-hour rate, or `null`/`0` if recording is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline records the same meeting, so the saving still measures routing alone, and meeting bot and transcription fees stack when a task records a call and then transcribes it. The log records `meeting_bot_minutes` and `meeting_bot_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals meeting bot minutes and their fees.
 
+### Screenshot capture fees
+
+A visual QA or web agent that captures page screenshots through a hosted API pays per capture, apart from the chat tokens judging the images and apart from any hosted browser session visiting the pages: ScreenshotOne Basic lists $17 a month for 2,000 screenshots ($8.50 per 1,000, extras $0.009 each, and failed renders are not counted), and Urlbox Hi-Fi lists $49 for 5,000 ($9.80 per 1,000). Checking a hundred pages visually can cost more in captures than in tokens, so count successful captures rendered, not pages visited, with `--screenshot-captures`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --screenshot-captures 100
+```
+
+```text
+screenshot captures: 100 ($0.8500 in screenshot fees)
+estimated cost: $0.8515
+```
+
+The rate is `screenshot_price_per_1k_usd` in `router.json` (8.5 by default; set your provider's per-1,000 rate at your volume, or `null`/`0` if captures are free or taken locally). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline captures the same pages, so the saving still measures routing alone, and screenshot and browser fees stack when a hosted browser session visits pages that are then captured. The log records `screenshot_captures` and `screenshot_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals screenshot captures and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -980,7 +995,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-367 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+373 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
