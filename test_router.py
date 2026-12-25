@@ -7092,3 +7092,117 @@ def test_cli_captcha_solves_batch_and_stats(tmp_path):
     assert summary["captcha_solves"] == 2000
     assert summary["captcha_cost_usd"] == 1.6
     assert router.summarise([])["captcha_solves"] == 0
+
+
+def test_estimate_cost_market_data_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1,000
+    # paid market data calls at $0.50 per
+    # 1,000 adds $0.50.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        market_data_calls=1000) == 0.5015
+    assert router.market_data_cost(config, 1000) == 0.5
+    assert router.market_data_cost(config, 0) == 0.0
+    assert router.market_data_cost(config, None) == 0.0
+    config["market_data_price_per_1k_usd"] = 1.0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        market_data_calls=1000) == 1.0015
+    for free in (None, 0):
+        config["market_data_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            market_data_calls=1000) == 0.0015
+    del config["market_data_price_per_1k_usd"]
+    assert router.market_data_cost(config, 1000) == 0.5
+
+
+def test_market_data_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        market_data_calls=1000) == 0.50075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        market_data_calls=1000) == 0.503
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        market_data_calls=1000) == 0.50165
+    # Market data stacks with captcha solves:
+    # 1,000 at $0.80 per 1,000 adds $0.80.
+    assert router.estimate_cost(
+        "cheap", 2000, config, captcha_solves=1000,
+        market_data_calls=1000) == 1.3015
+
+
+def test_route_market_data_calls_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), market_data_calls=1000)
+    assert record["market_data_calls"] == 1000
+    assert record["market_data_cost_usd"] == 0.5
+    assert record["estimated_cost_usd"] == 0.5015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "market_data_calls" not in plain
+
+
+def test_market_data_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("check the quote", 0, config,
+                          str(log), market_data_calls=1000)
+    assert record["estimated_cost_usd"] == 0.5
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.4
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("check the quote", 0, config,
+                     str(log), market_data_calls=1000)
+
+
+def test_market_data_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "1000", True):
+        with pytest.raises(ValueError,
+                           match="market_data_calls"):
+            router.route("fix the typo", 2000, config, str(log),
+                         market_data_calls=bad)
+        with pytest.raises(ValueError,
+                           match="market_data_calls"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               market_data_calls=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.5", True):
+        config["market_data_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="market_data_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_market_data_calls_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--market-data-calls", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "market data calls: 1000 " \
+        "($0.5000 in market data fees)" in out.stdout
+    assert "estimated cost: $0.5015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("check the quote\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--market-data-calls", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "market data calls: 2000 " \
+        "($1.0000 in market data fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["market_data_calls"] == 2000
+    assert summary["market_data_cost_usd"] == 1.0
+    assert router.summarise([])["market_data_calls"] == 0
