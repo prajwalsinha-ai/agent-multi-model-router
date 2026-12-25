@@ -531,6 +531,18 @@ def default_config():
         # challenges are not charged. Set to null
         # or 0 if solves are free.
         "captcha_price_per_1k_usd": 0.8,
+        # A finance agent pulling quotes or
+        # fundamentals pays its market data
+        # provider per API call, apart from chat
+        # tokens and any news call: entry plans
+        # work out around $0.29 to $0.50 per
+        # 1,000 calls (FMP Starter about $0.29,
+        # Alpha Vantage about $0.50), with free
+        # tiers capped at a few calls a minute
+        # or 25 a day. Count paid calls past any
+        # free allowance. Set to null or 0 if
+        # calls are free.
+        "market_data_price_per_1k_usd": 0.5,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1107,6 +1119,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "captcha_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    market_data_price = config.get(
+        "market_data_price_per_1k_usd", 0.5)
+    if market_data_price is not None and (
+        isinstance(market_data_price, bool)
+        or not isinstance(market_data_price, (int, float))
+        or market_data_price < 0
+    ):
+        raise ValueError(
+            "market_data_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2128,6 +2151,27 @@ def captcha_cost(config, captcha_solves):
     return round(captcha_solves * price / 1000, 6)
 
 
+def market_data_cost(config, market_data_calls):
+    """Per-call fee for hosted market data, in USD.
+
+    Missing price means the usual $0.50 per 1,000
+    calls (entry plans work out around $0.29 to
+    $0.50 per 1,000 calls: FMP Starter about
+    $0.29, Alpha Vantage about $0.50, with free
+    tiers capped at a few calls a minute or 25 a
+    day); null means calls carry no fee. Count
+    paid calls past any free allowance, not rows
+    or symbols returned by one call. It runs on
+    the data provider, so neither the batch lane,
+    service tier nor data residency changes it.
+    """
+    price = config.get(
+        "market_data_price_per_1k_usd", 0.5)
+    if not market_data_calls or not price:
+        return 0.0
+    return round(market_data_calls * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2357,7 +2401,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           fx_calls=None,
           ip_lookups=None,
           news_calls=None,
-          captcha_solves=None):
+          captcha_solves=None,
+          market_data_calls=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2670,6 +2715,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     tokens, unchanged by batch lane, service
     tier and data residency, and stacks with
     the news fee.
+    market_data_calls adds the per-call market
+    data fee (see market_data_cost): each paid
+    call bills flat apart from any CAPTCHA
+    solve for the same task, owed with unknown
+    chat tokens, unchanged by batch lane,
+    service tier and data residency, and stacks
+    with the captcha fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2775,7 +2827,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + news_cost(
                      config, news_calls)
                  + captcha_cost(
-                     config, captcha_solves), 6)
+                     config, captcha_solves)
+                 + market_data_cost(
+                     config, market_data_calls), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2922,7 +2976,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + news_cost(
                      config, news_calls)
                  + captcha_cost(
-                     config, captcha_solves), 6)
+                     config, captcha_solves)
+                 + market_data_cost(
+                     config, market_data_calls), 6)
 
 
 def month_spent(records, now=None):
@@ -2986,7 +3042,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           fx_calls=None,
           ip_lookups=None,
           news_calls=None,
-          captcha_solves=None):
+          captcha_solves=None,
+          market_data_calls=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3405,6 +3462,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     treatment as the search fees. The log
     records "captcha_solves" and
     "captcha_cost_usd".
+    market_data_calls: paid hosted market data
+    API calls this task will make, priced at
+    market_data_price_per_1k_usd ($0.50 per
+    1,000 calls by default) on top of the
+    token cost, with the same baseline and
+    budget treatment as the search fees. The
+    log records "market_data_calls" and
+    "market_data_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3761,6 +3826,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "captcha_solves must be a "
             "non-negative whole number"
         )
+    if market_data_calls is not None and (
+        isinstance(market_data_calls, bool)
+        or not isinstance(market_data_calls, int)
+        or market_data_calls < 0
+    ):
+        raise ValueError(
+            "market_data_calls must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4041,7 +4115,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           fx_calls=fx_calls,
                           ip_lookups=ip_lookups,
                           news_calls=news_calls,
-                          captcha_solves=captcha_solves)
+                          captcha_solves=captcha_solves,
+                          market_data_calls=market_data_calls)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4122,7 +4197,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           fx_calls=fx_calls,
                           ip_lookups=ip_lookups,
                           news_calls=news_calls,
-                          captcha_solves=captcha_solves)
+                          captcha_solves=captcha_solves,
+                          market_data_calls=market_data_calls)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4409,6 +4485,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["captcha_cost_usd"] = (
             captcha_cost(
                 config, captcha_solves))
+    if market_data_calls is not None:
+        record["market_data_calls"] = market_data_calls
+        record["market_data_cost_usd"] = (
+            market_data_cost(
+                config, market_data_calls))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4483,7 +4564,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           fx_calls=None,
           ip_lookups=None,
           news_calls=None,
-          captcha_solves=None):
+          captcha_solves=None,
+          market_data_calls=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -4867,6 +4949,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "captcha_solves must be a "
             "non-negative whole number"
         )
+    if market_data_calls is not None and (
+        isinstance(market_data_calls, bool)
+        or not isinstance(market_data_calls, int)
+        or market_data_calls < 0
+    ):
+        raise ValueError(
+            "market_data_calls must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5040,7 +5131,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           fx_calls=fx_calls,
                           ip_lookups=ip_lookups,
                           news_calls=news_calls,
-                          captcha_solves=captcha_solves)
+                          captcha_solves=captcha_solves,
+                          market_data_calls=market_data_calls)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -5450,6 +5542,13 @@ def summarise(records):
             r.get("captcha_cost_usd", 0.0)
             for r in records
         ), 4),
+        "market_data_calls": sum(
+            r.get("market_data_calls", 0) for r in records
+        ),
+        "market_data_cost_usd": round(sum(
+            r.get("market_data_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -5545,7 +5644,9 @@ def cmd_route(args):
                        news_calls=(
                            args.news_calls),
                        captcha_solves=(
-                           args.captcha_solves))
+                           args.captcha_solves),
+                       market_data_calls=(
+                           args.market_data_calls))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -5927,6 +6028,13 @@ def cmd_route(args):
             f"(${record['captcha_cost_usd']:.4f} in "
             "captcha fees)"
         )
+    if record.get("market_data_calls"):
+        print(
+            "market data calls: "
+            f"{record['market_data_calls']} "
+            f"(${record['market_data_cost_usd']:.4f} in "
+            "market data fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -5970,7 +6078,8 @@ def cmd_route(args):
             or record.get("fx_calls")
             or record.get("ip_lookups")
             or record.get("news_calls")
-            or record.get("captcha_solves")):
+            or record.get("captcha_solves")
+            or record.get("market_data_calls")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -6083,7 +6192,9 @@ def cmd_route_batch(args):
                        news_calls=(
                            args.news_calls),
                        captcha_solves=(
-                           args.captcha_solves))
+                           args.captcha_solves),
+                       market_data_calls=(
+                           args.market_data_calls))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -6480,6 +6591,13 @@ def cmd_stats(args):
             f"{summary['captcha_solves']} "
             f"(${summary['captcha_cost_usd']:.4f} in "
             "captcha fees)"
+        )
+    if summary.get("market_data_calls"):
+        print(
+            "market data calls: "
+            f"{summary['market_data_calls']} "
+            f"(${summary['market_data_cost_usd']:.4f} in "
+            "market data fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -7085,6 +7203,16 @@ def main(argv=None):
                               "price_per_1k_usd, "
                               "$0.80 per 1,000 by "
                               "default)")
+    p_route.add_argument("--market-data-calls", type=int,
+                         default=None,
+                         help="Paid hosted market "
+                              "data API calls this "
+                              "task will make, priced "
+                              "per 1,000 on top of "
+                              "chat tokens (market_"
+                              "data_price_per_1k_usd, "
+                              "$0.50 per 1,000 by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -7487,6 +7615,14 @@ def main(argv=None):
                               "per 1,000 on top of "
                               "chat tokens ($0.80 per "
                               "1,000 by default)")
+    p_batch.add_argument("--market-data-calls", type=int,
+                         default=None,
+                         help="Paid hosted market "
+                              "data API calls to make "
+                              "per task, priced per "
+                              "1,000 on top of chat "
+                              "tokens ($0.50 per 1,000 "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
