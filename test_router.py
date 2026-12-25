@@ -6750,3 +6750,118 @@ def test_cli_fx_calls_batch_and_stats(tmp_path):
     assert summary["fx_calls"] == 2000
     assert summary["fx_cost_usd"] == 2.4
     assert router.summarise([])["fx_calls"] == 0
+
+
+def test_estimate_cost_ip_lookup_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1,000 paid
+    # IP geolocation lookups at $0.30 per 1,000 adds $0.30.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        ip_lookups=1000) == 0.3015
+    assert router.ip_lookup_cost(config, 1000) == 0.3
+    assert router.ip_lookup_cost(config, 0) == 0.0
+    assert router.ip_lookup_cost(config, None) == 0.0
+    # A cheaper IP data plan can say so.
+    config["ip_lookup_price_per_1k_usd"] = 0.15
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        ip_lookups=1000) == 0.1515
+    for free in (None, 0):
+        config["ip_lookup_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            ip_lookups=1000) == 0.0015
+    del config["ip_lookup_price_per_1k_usd"]
+    assert router.ip_lookup_cost(config, 1000) == 0.3
+
+
+def test_ip_lookup_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        ip_lookups=1000) == 0.30075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        ip_lookups=1000) == 0.303
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        ip_lookups=1000) == 0.30165
+    # The ip lookup fee stacks with fx calls:
+    # 1,000 at $1.20 per 1,000 adds $1.20
+    # on top of the $0.30 of ip lookups.
+    assert router.estimate_cost(
+        "cheap", 2000, config, fx_calls=1000,
+        ip_lookups=1000) == 1.5015
+
+
+def test_route_ip_lookups_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), ip_lookups=1000)
+    assert record["ip_lookups"] == 1000
+    assert record["ip_lookup_cost_usd"] == 0.3
+    assert record["estimated_cost_usd"] == 0.3015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "ip_lookups" not in plain
+
+
+def test_ip_lookup_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("locate the visitor", 0, config,
+                          str(log), ip_lookups=1000)
+    assert record["estimated_cost_usd"] == 0.3
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.2
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("locate the visitor", 0, config,
+                     str(log), ip_lookups=1000)
+
+
+def test_ip_lookup_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "1000", True):
+        with pytest.raises(ValueError,
+                           match="ip_lookups"):
+            router.route("fix the typo", 2000, config, str(log),
+                         ip_lookups=bad)
+        with pytest.raises(ValueError,
+                           match="ip_lookups"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               ip_lookups=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.3", True):
+        config["ip_lookup_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="ip_lookup_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_ip_lookups_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--ip-lookups", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "ip lookups: 1000 " \
+        "($0.3000 in ip lookup fees)" in out.stdout
+    assert "estimated cost: $0.3015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("locate the visitor\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--ip-lookups", "1000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "ip lookups: 2000 " \
+        "($0.6000 in ip lookup fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["ip_lookups"] == 2000
+    assert summary["ip_lookup_cost_usd"] == 0.6
+    assert router.summarise([])["ip_lookups"] == 0
