@@ -6865,3 +6865,116 @@ def test_cli_ip_lookups_batch_and_stats(tmp_path):
     assert summary["ip_lookups"] == 2000
     assert summary["ip_lookup_cost_usd"] == 0.6
     assert router.summarise([])["ip_lookups"] == 0
+
+
+def test_estimate_cost_news_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 400 paid
+    # news calls at $2.50 per 1,000 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        news_calls=400) == 1.0015
+    assert router.news_cost(config, 400) == 1.0
+    assert router.news_cost(config, 0) == 0.0
+    assert router.news_cost(config, None) == 0.0
+    config["news_price_per_1k_usd"] = 1.8
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        news_calls=1000) == 1.8015
+    for free in (None, 0):
+        config["news_price_per_1k_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            news_calls=400) == 0.0015
+    del config["news_price_per_1k_usd"]
+    assert router.news_cost(config, 400) == 1.0
+
+
+def test_news_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        news_calls=400) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        news_calls=400) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        news_calls=400) == 1.00165
+    # News stacks with ip lookups: 1,000 at
+    # $0.30 per 1,000 adds $0.30 on top.
+    assert router.estimate_cost(
+        "cheap", 2000, config, ip_lookups=1000,
+        news_calls=400) == 1.3015
+
+
+def test_route_news_calls_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), news_calls=400)
+    assert record["news_calls"] == 400
+    assert record["news_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "news_calls" not in plain
+
+
+def test_news_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("scan the headlines", 0, config,
+                          str(log), news_calls=400)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.5
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("scan the headlines", 0, config,
+                     str(log), news_calls=400)
+
+
+def test_news_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "400", True):
+        with pytest.raises(ValueError,
+                           match="news_calls"):
+            router.route("fix the typo", 2000, config, str(log),
+                         news_calls=bad)
+        with pytest.raises(ValueError,
+                           match="news_calls"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               news_calls=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "2.5", True):
+        config["news_price_per_1k_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="news_price_per_1k"):
+            router.validate_config(config)
+
+
+def test_cli_news_calls_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--news-calls", "400",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "news calls: 400 " \
+        "($1.0000 in news fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("scan the headlines\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--news-calls", "400",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "news calls: 800 " \
+        "($2.0000 in news fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["news_calls"] == 800
+    assert summary["news_cost_usd"] == 2.0
+    assert router.summarise([])["news_calls"] == 0
