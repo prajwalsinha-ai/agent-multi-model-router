@@ -887,6 +887,21 @@ estimated cost: $1.0015
 
 The rate is `news_price_per_1k_usd` in `router.json` (2.5 by default; set your provider's per-1,000 rate at your volume, or `null`/`0` if calls are free). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline makes the same calls, so the saving still measures routing alone, and news and ip lookup fees stack when headlines are localised for a reader. The log records `news_calls` and `news_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals news calls and their fees.
 
+### CAPTCHA solve fees
+
+A web agent that has to get past a CAPTCHA challenge on a site it is allowed to use pays per successful solve, apart from the chat tokens planning the task, apart from browser minutes and proxy traffic, and apart from any news call for the same task: CapSolver lists reCAPTCHA v2 at $0.80 per 1,000 solves, v3 at $1.00 and Cloudflare Turnstile at $1.20, while 2Captcha lists reCAPTCHA v2 at $1 to $2.99 per 1,000. Unsolved challenges are not charged, so count successful solves only with `--captcha-solves`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --captcha-solves 1000
+```
+
+```text
+captcha solves: 1000 ($0.8000 in captcha fees)
+estimated cost: $0.8015
+```
+
+The rate is `captcha_price_per_1k_usd` in `router.json` (0.8 by default; set your provider's per-1,000 rate for the challenge type you hit, or `null`/`0` if solves are free). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline needs the same solves, so the saving still measures routing alone, and captcha and news fees stack when a task reads headlines behind a challenge. The log records `captcha_solves` and `captcha_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals captcha solves and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -1070,7 +1085,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-403 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+409 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
