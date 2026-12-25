@@ -509,6 +509,16 @@ def default_config():
         # Count paid lookups past any free allowance.
         # Set to null or 0 if lookups are free.
         "ip_lookup_price_per_1k_usd": 0.3,
+        # A research or monitoring agent that pulls
+        # headlines through a hosted news API pays
+        # per call, apart from chat tokens and any
+        # IP lookup for the same reader: mediastack
+        # lists Standard at $24.99 a month for
+        # 10,000 calls ($2.50 per 1,000), NewsAPI
+        # Business $449 for 250,000 ($1.80 per
+        # 1,000). Count paid calls past any free
+        # allowance. Set to null or 0 if free.
+        "news_price_per_1k_usd": 2.5,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1063,6 +1073,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "ip_lookup_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    news_price = config.get(
+        "news_price_per_1k_usd", 2.5)
+    if news_price is not None and (
+        isinstance(news_price, bool)
+        or not isinstance(news_price, (int, float))
+        or news_price < 0
+    ):
+        raise ValueError(
+            "news_price_per_1k_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2044,6 +2065,25 @@ def ip_lookup_cost(config, ip_lookups):
     return round(ip_lookups * price / 1000, 6)
 
 
+def news_cost(config, news_calls):
+    """Per-call fee for hosted news data, in USD.
+
+    Missing price means the usual $2.50 per 1,000
+    calls (mediastack lists Standard at $24.99 a
+    month for 10,000 calls, NewsAPI Business $449
+    for 250,000); null means calls carry no fee.
+    Count paid calls past any free allowance, not
+    articles returned by one call. It runs on the
+    news platform, so neither the batch lane,
+    service tier nor data residency changes it.
+    """
+    price = config.get(
+        "news_price_per_1k_usd", 2.5)
+    if not news_calls or not price:
+        return 0.0
+    return round(news_calls * price / 1000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2271,7 +2311,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           pdf_documents=None,
           weather_calls=None,
           fx_calls=None,
-          ip_lookups=None):
+          ip_lookups=None,
+          news_calls=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2570,6 +2611,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     owed with unknown chat tokens, unchanged
     by batch lane, service tier and data
     residency, and stacks with the fx fee.
+    news_calls adds the per-call news data
+    fee (see news_cost): each paid call bills
+    flat apart from any IP lookup for the
+    same reader, owed with unknown chat
+    tokens, unchanged by batch lane, service
+    tier and data residency, and stacks with
+    the ip lookup fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2671,7 +2719,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + fx_cost(
                      config, fx_calls)
                  + ip_lookup_cost(
-                     config, ip_lookups), 6)
+                     config, ip_lookups)
+                 + news_cost(
+                     config, news_calls), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2814,7 +2864,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + fx_cost(
                      config, fx_calls)
                  + ip_lookup_cost(
-                     config, ip_lookups), 6)
+                     config, ip_lookups)
+                 + news_cost(
+                     config, news_calls), 6)
 
 
 def month_spent(records, now=None):
@@ -2876,7 +2928,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           pdf_documents=None,
           weather_calls=None,
           fx_calls=None,
-          ip_lookups=None):
+          ip_lookups=None,
+          news_calls=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3279,6 +3332,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     budget treatment as the search fees. The
     log records "ip_lookups" and
     "ip_lookup_cost_usd".
+    news_calls: paid hosted news API calls
+    this task will make, priced at
+    news_price_per_1k_usd ($2.50 per 1,000
+    calls by default) on top of the token
+    cost, with the same baseline and budget
+    treatment as the search fees. The log
+    records "news_calls" and
+    "news_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3617,6 +3678,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "ip_lookups must be a "
             "non-negative whole number"
         )
+    if news_calls is not None and (
+        isinstance(news_calls, bool)
+        or not isinstance(news_calls, int)
+        or news_calls < 0
+    ):
+        raise ValueError(
+            "news_calls must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -3895,7 +3965,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          pdf_documents=pdf_documents,
                           weather_calls=weather_calls,
                           fx_calls=fx_calls,
-                          ip_lookups=ip_lookups)
+                          ip_lookups=ip_lookups,
+                          news_calls=news_calls)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -3974,7 +4045,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                          pdf_documents=pdf_documents,
                           weather_calls=weather_calls,
                           fx_calls=fx_calls,
-                          ip_lookups=ip_lookups)
+                          ip_lookups=ip_lookups,
+                          news_calls=news_calls)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4251,6 +4323,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["ip_lookup_cost_usd"] = (
             ip_lookup_cost(
                 config, ip_lookups))
+    if news_calls is not None:
+        record["news_calls"] = news_calls
+        record["news_cost_usd"] = (
+            news_cost(
+                config, news_calls))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4323,7 +4400,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           pdf_documents=None,
           weather_calls=None,
           fx_calls=None,
-          ip_lookups=None):
+          ip_lookups=None,
+          news_calls=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -4689,6 +4767,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "ip_lookups must be a "
             "non-negative whole number"
         )
+    if news_calls is not None and (
+        isinstance(news_calls, bool)
+        or not isinstance(news_calls, int)
+        or news_calls < 0
+    ):
+        raise ValueError(
+            "news_calls must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4860,7 +4947,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                          pdf_documents=pdf_documents,
                           weather_calls=weather_calls,
                           fx_calls=fx_calls,
-                          ip_lookups=ip_lookups)
+                          ip_lookups=ip_lookups,
+                          news_calls=news_calls)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -5256,6 +5344,13 @@ def summarise(records):
             r.get("ip_lookup_cost_usd", 0.0)
             for r in records
         ), 4),
+        "news_calls": sum(
+            r.get("news_calls", 0) for r in records
+        ),
+        "news_cost_usd": round(sum(
+            r.get("news_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -5347,7 +5442,9 @@ def cmd_route(args):
                        fx_calls=(
                            args.fx_calls),
                        ip_lookups=(
-                           args.ip_lookups))
+                           args.ip_lookups),
+                       news_calls=(
+                           args.news_calls))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -5715,6 +5812,13 @@ def cmd_route(args):
             f"(${record['ip_lookup_cost_usd']:.4f} in "
             "ip lookup fees)"
         )
+    if record.get("news_calls"):
+        print(
+            "news calls: "
+            f"{record['news_calls']} "
+            f"(${record['news_cost_usd']:.4f} in "
+            "news fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -5756,7 +5860,8 @@ def cmd_route(args):
             or record.get("pdf_documents")
             or record.get("weather_calls")
             or record.get("fx_calls")
-            or record.get("ip_lookups")):
+            or record.get("ip_lookups")
+            or record.get("news_calls")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -5865,7 +5970,9 @@ def cmd_route_batch(args):
                        fx_calls=(
                            args.fx_calls),
                        ip_lookups=(
-                           args.ip_lookups))
+                           args.ip_lookups),
+                       news_calls=(
+                           args.news_calls))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -6248,6 +6355,13 @@ def cmd_stats(args):
             f"{summary['ip_lookups']} "
             f"(${summary['ip_lookup_cost_usd']:.4f} in "
             "ip lookup fees)"
+        )
+    if summary.get("news_calls"):
+        print(
+            "news calls: "
+            f"{summary['news_calls']} "
+            f"(${summary['news_cost_usd']:.4f} in "
+            "news fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -6833,6 +6947,16 @@ def main(argv=None):
                               "price_per_1k_usd, "
                               "$0.30 per 1,000 by "
                               "default)")
+    p_route.add_argument("--news-calls", type=int,
+                         default=None,
+                         help="Paid hosted news "
+                              "API calls this task "
+                              "will make, priced per "
+                              "1,000 on top of chat "
+                              "tokens (news_"
+                              "price_per_1k_usd, "
+                              "$2.50 per 1,000 by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -7219,6 +7343,14 @@ def main(argv=None):
                               "top of chat tokens "
                               "($0.30 per 1,000 by "
                               "default)")
+    p_batch.add_argument("--news-calls", type=int,
+                         default=None,
+                         help="Paid hosted news "
+                              "API calls to make "
+                              "per task, priced per "
+                              "1,000 on top of chat "
+                              "tokens ($2.50 per "
+                              "1,000 by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
