@@ -543,6 +543,19 @@ def default_config():
         # free allowance. Set to null or 0 if
         # calls are free.
         "market_data_price_per_1k_usd": 0.5,
+        # An agent that ships files, media or
+        # datasets out of a cloud account pays
+        # egress per gigabyte sent to the
+        # internet, apart from chat tokens and
+        # proxy traffic: AWS lists $0.09 per GB
+        # for the first 10 TB a month after a
+        # 100 GB free allowance, Azure $0.087
+        # and Google Cloud $0.12, while
+        # Cloudflare R2 charges nothing. Count
+        # paid gigabytes past any free
+        # allowance, fractional pro rata. Set
+        # to null or 0 if egress is free.
+        "egress_price_per_gb_usd": 0.09,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1130,6 +1143,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "market_data_price_per_1k_usd must be a "
+            "non-negative number"
+        )
+    egress_price = config.get(
+        "egress_price_per_gb_usd", 0.09)
+    if egress_price is not None and (
+        isinstance(egress_price, bool)
+        or not isinstance(egress_price, (int, float))
+        or egress_price < 0
+    ):
+        raise ValueError(
+            "egress_price_per_gb_usd must be a "
             "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2172,6 +2196,28 @@ def market_data_cost(config, market_data_calls):
     return round(market_data_calls * price / 1000, 6)
 
 
+def egress_cost(config, egress_gb):
+    """Per-gigabyte cloud egress fee, in USD.
+
+    Missing price means the usual $0.09 per GB
+    (AWS lists $0.09 per GB for the first
+    10 TB a month sent to the internet after
+    a 100 GB free allowance, Azure $0.087
+    and Google Cloud $0.12, while Cloudflare
+    R2 charges nothing); null means egress
+    carries no fee. Count paid gigabytes past
+    any free allowance, fractional gigabytes
+    pro rata. It runs on the cloud account,
+    so neither the batch lane, service tier
+    nor data residency changes it.
+    """
+    price = config.get(
+        "egress_price_per_gb_usd", 0.09)
+    if not egress_gb or not price:
+        return 0.0
+    return round(egress_gb * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2402,7 +2448,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           ip_lookups=None,
           news_calls=None,
           captcha_solves=None,
-          market_data_calls=None):
+          market_data_calls=None,
+          egress_gb=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2722,6 +2769,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     chat tokens, unchanged by batch lane,
     service tier and data residency, and stacks
     with the captcha fee.
+    egress_gb adds the per-gigabyte cloud
+    egress fee (see egress_cost): paid
+    gigabytes sent to the internet bill flat
+    apart from any market data call for the
+    same task, owed with unknown chat tokens,
+    unchanged by batch lane, service tier and
+    data residency, and stacks with the
+    market data fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2829,7 +2884,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + captcha_cost(
                      config, captcha_solves)
                  + market_data_cost(
-                     config, market_data_calls), 6)
+                     config, market_data_calls)
+                 + egress_cost(
+                     config, egress_gb), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -2978,7 +3035,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + captcha_cost(
                      config, captcha_solves)
                  + market_data_cost(
-                     config, market_data_calls), 6)
+                     config, market_data_calls)
+                 + egress_cost(
+                     config, egress_gb), 6)
 
 
 def month_spent(records, now=None):
@@ -3043,7 +3102,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           ip_lookups=None,
           news_calls=None,
           captcha_solves=None,
-          market_data_calls=None):
+          market_data_calls=None,
+          egress_gb=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3470,6 +3530,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     budget treatment as the search fees. The
     log records "market_data_calls" and
     "market_data_cost_usd".
+    egress_gb: paid gigabytes this task will
+    send out of a cloud account to the
+    internet, priced at
+    egress_price_per_gb_usd ($0.09 per GB by
+    default) on top of the token cost, with
+    the same baseline and budget treatment
+    as the search fees. The log records
+    "egress_gb" and "egress_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3835,6 +3903,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "market_data_calls must be a "
             "non-negative whole number"
         )
+    if egress_gb is not None and (
+        isinstance(egress_gb, bool)
+        or not isinstance(egress_gb, (int, float))
+        or egress_gb < 0
+    ):
+        raise ValueError(
+            "egress_gb must be a non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4116,7 +4192,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           ip_lookups=ip_lookups,
                           news_calls=news_calls,
                           captcha_solves=captcha_solves,
-                          market_data_calls=market_data_calls)
+                          market_data_calls=market_data_calls,
+                          egress_gb=egress_gb)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4198,7 +4275,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           ip_lookups=ip_lookups,
                           news_calls=news_calls,
                           captcha_solves=captcha_solves,
-                          market_data_calls=market_data_calls)
+                          market_data_calls=market_data_calls,
+                          egress_gb=egress_gb)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4490,6 +4568,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["market_data_cost_usd"] = (
             market_data_cost(
                 config, market_data_calls))
+    if egress_gb is not None:
+        record["egress_gb"] = egress_gb
+        record["egress_cost_usd"] = (
+            egress_cost(
+                config, egress_gb))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4565,7 +4648,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           ip_lookups=None,
           news_calls=None,
           captcha_solves=None,
-          market_data_calls=None):
+          market_data_calls=None,
+          egress_gb=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -4958,6 +5042,14 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "market_data_calls must be a "
             "non-negative whole number"
         )
+    if egress_gb is not None and (
+        isinstance(egress_gb, bool)
+        or not isinstance(egress_gb, (int, float))
+        or egress_gb < 0
+    ):
+        raise ValueError(
+            "egress_gb must be a non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5132,7 +5224,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           ip_lookups=ip_lookups,
                           news_calls=news_calls,
                           captcha_solves=captcha_solves,
-                          market_data_calls=market_data_calls)
+                          market_data_calls=market_data_calls,
+                          egress_gb=egress_gb)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -5549,6 +5642,13 @@ def summarise(records):
             r.get("market_data_cost_usd", 0.0)
             for r in records
         ), 4),
+        "egress_gb": round(sum(
+            r.get("egress_gb", 0) for r in records
+        ), 6),
+        "egress_cost_usd": round(sum(
+            r.get("egress_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -5646,7 +5746,9 @@ def cmd_route(args):
                        captcha_solves=(
                            args.captcha_solves),
                        market_data_calls=(
-                           args.market_data_calls))
+                           args.market_data_calls),
+                       egress_gb=(
+                           args.egress_gb))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -6035,6 +6137,13 @@ def cmd_route(args):
             f"(${record['market_data_cost_usd']:.4f} in "
             "market data fees)"
         )
+    if record.get("egress_gb"):
+        print(
+            "egress traffic: "
+            f"{record['egress_gb']} GB "
+            f"(${record['egress_cost_usd']:.4f} in "
+            "egress fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -6079,7 +6188,8 @@ def cmd_route(args):
             or record.get("ip_lookups")
             or record.get("news_calls")
             or record.get("captcha_solves")
-            or record.get("market_data_calls")):
+            or record.get("market_data_calls")
+            or record.get("egress_gb")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -6194,7 +6304,9 @@ def cmd_route_batch(args):
                        captcha_solves=(
                            args.captcha_solves),
                        market_data_calls=(
-                           args.market_data_calls))
+                           args.market_data_calls),
+                       egress_gb=(
+                           args.egress_gb))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -6598,6 +6710,13 @@ def cmd_stats(args):
             f"{summary['market_data_calls']} "
             f"(${summary['market_data_cost_usd']:.4f} in "
             "market data fees)"
+        )
+    if summary.get("egress_gb"):
+        print(
+            "egress traffic: "
+            f"{summary['egress_gb']} GB "
+            f"(${summary['egress_cost_usd']:.4f} in "
+            "egress fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -7213,6 +7332,16 @@ def main(argv=None):
                               "data_price_per_1k_usd, "
                               "$0.50 per 1,000 by "
                               "default)")
+    p_route.add_argument("--egress-gb", type=float,
+                         default=None,
+                         help="Paid gigabytes this "
+                              "task will send out of "
+                              "a cloud account to the "
+                              "internet, priced per "
+                              "GB on top of chat "
+                              "tokens (egress_price_"
+                              "per_gb_usd, $0.09 per "
+                              "GB by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -7623,6 +7752,15 @@ def main(argv=None):
                               "1,000 on top of chat "
                               "tokens ($0.50 per 1,000 "
                               "by default)")
+    p_batch.add_argument("--egress-gb", type=float,
+                         default=None,
+                         help="Paid gigabytes to "
+                              "send out of a cloud "
+                              "account to the "
+                              "internet per task, "
+                              "priced per GB on top "
+                              "of chat tokens ($0.09 "
+                              "per GB by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
