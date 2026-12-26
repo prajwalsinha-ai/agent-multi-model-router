@@ -947,6 +947,21 @@ estimated cost: $1.0015
 
 The rate is `function_price_per_1m_gb_seconds_usd` in `router.json` (16.666667 by default; set your platform's per-1M GB-second rate, or `null`/`0` if functions are free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline runs the same function time, so the saving still measures routing alone, and function and egress fees stack when a backend job ships its output out of the cloud account. The log records `function_gb_seconds` and `function_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals function time and its fees.
 
+### Object storage fees
+
+An agent that keeps files, media or datasets in object storage pays rent per GB-month, apart from the chat tokens, apart from any function time producing them and apart from any egress shipping them out: AWS S3 Standard lists $0.023 per GB-month for the first 50 TB a month, Google Cloud Storage about $0.020 and Azure Blob Hot $0.0208, so keeping 100 GB for a month costs $2.30 before any model call. Count paid GB-months past any free allowance, one GB kept for half a month being half a GB-month, fractional pro rata, with `--storage-gb-months`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --storage-gb-months 100
+```
+
+```text
+object storage: 100.0 GB-months ($2.3000 in storage fees)
+estimated cost: $2.3015
+```
+
+The rate is `storage_price_per_gb_month_usd` in `router.json` (0.023 by default; set your provider's per-GB-month rate at your volume and storage class, or `null`/`0` if storage is free or local). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline keeps the same gigabytes, so the saving still measures routing alone, and storage and function fees stack when a backend job keeps its output in a bucket. The log records `storage_gb_months` and `storage_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals object storage and its fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -1130,7 +1145,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-427 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+433 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
