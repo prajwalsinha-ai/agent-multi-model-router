@@ -962,6 +962,21 @@ estimated cost: $2.3015
 
 The rate is `storage_price_per_gb_month_usd` in `router.json` (0.023 by default; set your provider's per-GB-month rate at your volume and storage class, or `null`/`0` if storage is free or local). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline keeps the same gigabytes, so the saving still measures routing alone, and storage and function fees stack when a backend job keeps its output in a bucket. The log records `storage_gb_months` and `storage_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals object storage and its fees.
 
+### API gateway fees
+
+An agent behind a managed API gateway pays per request received, apart from the chat tokens, apart from any function time handling them and apart from any storage or egress behind them: AWS API Gateway lists $3.50 per million REST API requests for the first 333 million a month and $1.00 per million for HTTP APIs, after a free tier of one million calls a month for 12 months, so a million paid REST requests cost $3.50 before any model call. Count paid requests past any free allowance with `--api-gateway-requests`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --api-gateway-requests 1000000
+```
+
+```text
+api gateway: 1000000 requests ($3.5000 in gateway fees)
+estimated cost: $3.5015
+```
+
+The rate is `api_gateway_price_per_1m_requests_usd` in `router.json` (3.5 by default; set 1.0 for HTTP APIs, your provider's per-million rate at your volume, or `null`/`0` if the gateway is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline receives the same requests, so the saving still measures routing alone, and gateway and storage fees stack when an endpoint keeps its output in a bucket. The log records `api_gateway_requests` and `api_gateway_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals gateway requests and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -1145,7 +1160,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-433 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+439 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, api-gateway-request, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
