@@ -7206,3 +7206,117 @@ def test_cli_market_data_calls_batch_and_stats(tmp_path):
     assert summary["market_data_calls"] == 2000
     assert summary["market_data_cost_usd"] == 1.0
     assert router.summarise([])["market_data_calls"] == 0
+
+
+def test_estimate_cost_egress_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 10 paid
+    # egress gigabytes at $0.09 per GB adds
+    # $0.90.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        egress_gb=10) == 0.9015
+    assert router.egress_cost(config, 10) == 0.9
+    assert router.egress_cost(config, 0) == 0.0
+    assert router.egress_cost(config, None) == 0.0
+    config["egress_price_per_gb_usd"] = 0.1
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        egress_gb=10) == 1.0015
+    for free in (None, 0):
+        config["egress_price_per_gb_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            egress_gb=10) == 0.0015
+    del config["egress_price_per_gb_usd"]
+    assert router.egress_cost(config, 10) == 0.9
+
+
+def test_egress_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        egress_gb=10) == 0.90075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        egress_gb=10) == 0.903
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        egress_gb=10) == 0.90165
+    # Egress stacks with market data calls:
+    # 1,000 at $0.50 per 1,000 adds $0.50.
+    assert router.estimate_cost(
+        "cheap", 2000, config, market_data_calls=1000,
+        egress_gb=10) == 1.4015
+
+
+def test_route_egress_gb_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), egress_gb=10)
+    assert record["egress_gb"] == 10
+    assert record["egress_cost_usd"] == 0.9
+    assert record["estimated_cost_usd"] == 0.9015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "egress_gb" not in plain
+
+
+def test_egress_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("ship the dataset", 0, config,
+                          str(log), egress_gb=10)
+    assert record["estimated_cost_usd"] == 0.9
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.8
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("ship the dataset", 0, config,
+                     str(log), egress_gb=10)
+
+
+def test_egress_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "10", True):
+        with pytest.raises(ValueError,
+                           match="egress_gb"):
+            router.route("fix the typo", 2000, config, str(log),
+                         egress_gb=bad)
+        with pytest.raises(ValueError,
+                           match="egress_gb"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               egress_gb=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.09", True):
+        config["egress_price_per_gb_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="egress_price_per_gb"):
+            router.validate_config(config)
+
+
+def test_cli_egress_gb_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--egress-gb", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "egress traffic: 10.0 GB " \
+        "($0.9000 in egress fees)" in out.stdout
+    assert "estimated cost: $0.9015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("ship the dataset\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--egress-gb", "10",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "egress traffic: 20.0 GB " \
+        "($1.8000 in egress fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["egress_gb"] == 20.0
+    assert summary["egress_cost_usd"] == 1.8
+    assert router.summarise([])["egress_gb"] == 0
