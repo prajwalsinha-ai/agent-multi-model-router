@@ -7549,3 +7549,119 @@ def test_cli_storage_gb_months_batch_and_stats(tmp_path):
     assert summary["storage_gb_months"] == 200.0
     assert summary["storage_cost_usd"] == 4.6
     assert router.summarise([])["storage_gb_months"] == 0
+
+
+def test_estimate_cost_api_gateway_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1M paid
+    # API gateway requests at $3.50 per 1M
+    # adds $3.50.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        api_gateway_requests=1000000) == 3.5015
+    assert router.api_gateway_cost(
+        config, 1000000) == 3.5
+    assert router.api_gateway_cost(config, 0) == 0.0
+    assert router.api_gateway_cost(config, None) == 0.0
+    config["api_gateway_price_per_1m_requests_usd"] = 1.0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        api_gateway_requests=1000000) == 1.0015
+    for free in (None, 0):
+        config["api_gateway_price_per_1m_requests_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            api_gateway_requests=1000000) == 0.0015
+    del config["api_gateway_price_per_1m_requests_usd"]
+    assert router.api_gateway_cost(config, 1000000) == 3.5
+
+
+def test_api_gateway_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        api_gateway_requests=1000000) == 3.50075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        api_gateway_requests=1000000) == 3.503
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        api_gateway_requests=1000000) == 3.50165
+    # Gateway stacks with storage: 100 GB-months
+    # at $0.023 per GB-month adds $2.30.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        storage_gb_months=100,
+        api_gateway_requests=1000000) == 5.8015
+
+
+def test_route_api_gateway_requests_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), api_gateway_requests=1000000)
+    assert record["api_gateway_requests"] == 1000000
+    assert record["api_gateway_cost_usd"] == 3.5
+    assert record["estimated_cost_usd"] == 3.5015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "api_gateway_requests" not in plain
+
+
+def test_api_gateway_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("serve the endpoint", 0, config,
+                          str(log), api_gateway_requests=1000000)
+    assert record["estimated_cost_usd"] == 3.5
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("serve the endpoint", 0, config,
+                     str(log), api_gateway_requests=1000000)
+
+
+def test_api_gateway_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "1000000", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="api_gateway_requests"):
+            router.route("fix the typo", 2000, config, str(log),
+                         api_gateway_requests=bad)
+        with pytest.raises(ValueError,
+                           match="api_gateway_requests"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               api_gateway_requests=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "3.5", True):
+        config["api_gateway_price_per_1m_requests_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="api_gateway_price_per_1m_requests"):
+            router.validate_config(config)
+
+
+def test_cli_api_gateway_requests_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--api-gateway-requests", "1000000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "api gateway: 1000000 requests " \
+        "($3.5000 in gateway fees)" in out.stdout
+    assert "estimated cost: $3.5015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("serve the endpoint\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--api-gateway-requests", "1000000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "api gateway: 2000000 requests " \
+        "($7.0000 in gateway fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["api_gateway_requests"] == 2000000
+    assert summary["api_gateway_cost_usd"] == 7.0
+    assert router.summarise([])["api_gateway_requests"] == 0
