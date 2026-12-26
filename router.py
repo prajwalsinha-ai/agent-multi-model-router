@@ -568,6 +568,19 @@ def default_config():
         # free or self-hosted. Price is per 1M
         # GB-seconds.
         "function_price_per_1m_gb_seconds_usd": 16.666667,
+        # An agent that keeps files, media or
+        # datasets in object storage pays rent
+        # per GB-month, apart from chat tokens,
+        # function time and egress shipping them
+        # out: AWS S3 Standard lists $0.023 per
+        # GB-month for the first 50 TB a month,
+        # Google Cloud Storage about $0.020 and
+        # Azure Blob Hot $0.0208. Count paid
+        # GB-months past any free allowance (one
+        # GB kept for half a month is half a
+        # GB-month), fractional pro rata. Set to
+        # null or 0 if storage is free or local.
+        "storage_price_per_gb_month_usd": 0.023,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1179,6 +1192,17 @@ def validate_config(config):
         raise ValueError(
             "function_price_per_1m_gb_seconds_usd "
             "must be a non-negative number"
+        )
+    storage_price = config.get(
+        "storage_price_per_gb_month_usd", 0.023)
+    if storage_price is not None and (
+        isinstance(storage_price, bool)
+        or not isinstance(storage_price, (int, float))
+        or storage_price < 0
+    ):
+        raise ValueError(
+            "storage_price_per_gb_month_usd must be a "
+            "non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
     if code_price is not None and (
@@ -2264,6 +2288,29 @@ def function_cost(config, function_gb_seconds):
     return round(function_gb_seconds * price / 1000000, 6)
 
 
+def storage_cost(config, storage_gb_months):
+    """Per-GB-month object storage fee, in USD.
+
+    Missing price means the usual $0.023 per
+    GB-month (AWS S3 Standard lists $0.023 per
+    GB-month for the first 50 TB a month,
+    Google Cloud Storage about $0.020 and
+    Azure Blob Hot $0.0208); null means
+    storage carries no fee. Count paid
+    GB-months past any free allowance, one GB
+    kept for half a month being half a
+    GB-month, fractional pro rata. It rents
+    on the cloud account, so neither the
+    batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "storage_price_per_gb_month_usd", 0.023)
+    if not storage_gb_months or not price:
+        return 0.0
+    return round(storage_gb_months * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2496,7 +2543,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           captcha_solves=None,
           market_data_calls=None,
           egress_gb=None,
-          function_gb_seconds=None):
+          function_gb_seconds=None,
+          storage_gb_months=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2832,6 +2880,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service tier and
     data residency, and stacks with the egress
     fee.
+    storage_gb_months adds the per-GB-month
+    object storage fee (see storage_cost):
+    paid gigabytes kept over time bill flat
+    apart from any function time for the same
+    task, owed with unknown chat tokens,
+    unchanged by batch lane, service tier and
+    data residency, and stacks with the
+    function fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -2943,7 +2999,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + egress_cost(
                      config, egress_gb)
                  + function_cost(
-                     config, function_gb_seconds), 6)
+                     config, function_gb_seconds)
+                 + storage_cost(
+                     config, storage_gb_months), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3096,7 +3154,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + egress_cost(
                      config, egress_gb)
                  + function_cost(
-                     config, function_gb_seconds), 6)
+                     config, function_gb_seconds)
+                 + storage_cost(
+                     config, storage_gb_months), 6)
 
 
 def month_spent(records, now=None):
@@ -3163,7 +3223,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           captcha_solves=None,
           market_data_calls=None,
           egress_gb=None,
-          function_gb_seconds=None):
+          function_gb_seconds=None,
+          storage_gb_months=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3608,6 +3669,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     search fees. The log records
     "function_gb_seconds" and
     "function_cost_usd".
+    storage_gb_months: paid object storage
+    this task will keep, in GB-months, priced
+    at storage_price_per_gb_month_usd ($0.023
+    per GB-month by default) on top of the
+    token cost, with the same baseline and
+    budget treatment as the search fees. The
+    log records "storage_gb_months" and
+    "storage_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -3991,6 +4060,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "function_gb_seconds must be a "
             "non-negative number"
         )
+    if storage_gb_months is not None and (
+        isinstance(storage_gb_months, bool)
+        or not isinstance(
+            storage_gb_months, (int, float))
+        or storage_gb_months < 0
+    ):
+        raise ValueError(
+            "storage_gb_months must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4274,7 +4353,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           captcha_solves=captcha_solves,
                           market_data_calls=market_data_calls,
                           egress_gb=egress_gb,
-                          function_gb_seconds=function_gb_seconds)
+                          function_gb_seconds=function_gb_seconds,
+                          storage_gb_months=storage_gb_months)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4358,7 +4438,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           captcha_solves=captcha_solves,
                           market_data_calls=market_data_calls,
                           egress_gb=egress_gb,
-                          function_gb_seconds=function_gb_seconds)
+                          function_gb_seconds=function_gb_seconds,
+                          storage_gb_months=storage_gb_months)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4661,6 +4742,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["function_cost_usd"] = (
             function_cost(
                 config, function_gb_seconds))
+    if storage_gb_months is not None:
+        record["storage_gb_months"] = (
+            storage_gb_months)
+        record["storage_cost_usd"] = (
+            storage_cost(
+                config, storage_gb_months))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4738,7 +4825,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           captcha_solves=None,
           market_data_calls=None,
           egress_gb=None,
-          function_gb_seconds=None):
+          function_gb_seconds=None,
+          storage_gb_months=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -5149,6 +5237,16 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "function_gb_seconds must be a "
             "non-negative number"
         )
+    if storage_gb_months is not None and (
+        isinstance(storage_gb_months, bool)
+        or not isinstance(
+            storage_gb_months, (int, float))
+        or storage_gb_months < 0
+    ):
+        raise ValueError(
+            "storage_gb_months must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5325,7 +5423,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           captcha_solves=captcha_solves,
                           market_data_calls=market_data_calls,
                           egress_gb=egress_gb,
-                          function_gb_seconds=function_gb_seconds)
+                          function_gb_seconds=function_gb_seconds,
+                          storage_gb_months=storage_gb_months)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -5757,6 +5856,14 @@ def summarise(records):
             r.get("function_cost_usd", 0.0)
             for r in records
         ), 4),
+        "storage_gb_months": round(sum(
+            r.get("storage_gb_months", 0)
+            for r in records
+        ), 6),
+        "storage_cost_usd": round(sum(
+            r.get("storage_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -5858,7 +5965,9 @@ def cmd_route(args):
                        egress_gb=(
                            args.egress_gb),
                        function_gb_seconds=(
-                           args.function_gb_seconds))
+                           args.function_gb_seconds),
+                       storage_gb_months=(
+                           args.storage_gb_months))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -6262,6 +6371,14 @@ def cmd_route(args):
             f"(${record['function_cost_usd']:.4f} "
             "in function fees)"
         )
+    if record.get("storage_gb_months"):
+        print(
+            "object storage: "
+            f"{record['storage_gb_months']} "
+            "GB-months "
+            f"(${record['storage_cost_usd']:.4f} "
+            "in storage fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -6308,7 +6425,8 @@ def cmd_route(args):
             or record.get("captcha_solves")
             or record.get("market_data_calls")
             or record.get("egress_gb")
-            or record.get("function_gb_seconds")):
+            or record.get("function_gb_seconds")
+            or record.get("storage_gb_months")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -6427,7 +6545,9 @@ def cmd_route_batch(args):
                        egress_gb=(
                            args.egress_gb),
                        function_gb_seconds=(
-                           args.function_gb_seconds))
+                           args.function_gb_seconds),
+                       storage_gb_months=(
+                           args.storage_gb_months))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -6846,6 +6966,14 @@ def cmd_stats(args):
             "GB-seconds "
             f"(${summary['function_cost_usd']:.4f} "
             "in function fees)"
+        )
+    if summary.get("storage_gb_months"):
+        print(
+            "object storage: "
+            f"{summary['storage_gb_months']} "
+            "GB-months "
+            f"(${summary['storage_cost_usd']:.4f} "
+            "in storage fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -7483,6 +7611,17 @@ def main(argv=None):
                               "1m_gb_seconds_usd, "
                               "$16.666667 per 1M by "
                               "default)")
+    p_route.add_argument("--storage-gb-months",
+                         type=float, default=None,
+                         help="Paid object storage "
+                              "GB-months this task "
+                              "will keep, priced per "
+                              "GB-month on top of "
+                              "chat tokens "
+                              "(storage_price_per_"
+                              "gb_month_usd, $0.023 "
+                              "per GB-month by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -7910,6 +8049,14 @@ def main(argv=None):
                               "1M GB-seconds on top "
                               "of chat tokens "
                               "($16.666667 per 1M "
+                              "by default)")
+    p_batch.add_argument("--storage-gb-months",
+                         type=float, default=None,
+                         help="Paid object storage "
+                              "GB-months per task, "
+                              "priced per GB-month "
+                              "on top of chat tokens "
+                              "($0.023 per GB-month "
                               "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
