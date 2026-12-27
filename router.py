@@ -621,6 +621,20 @@ def default_config():
         # to null or 0 if logs are free or
         # self-hosted. Price is per GB.
         "log_ingestion_price_per_gb_usd": 0.5,
+        # An agent that keeps its state or
+        # memory in a hosted database pays per
+        # write, apart from chat tokens and any
+        # logs it writes: AWS DynamoDB on-demand
+        # lists $0.625 per million write request
+        # units in us-east-1 (one unit per write
+        # up to 1 KB, index writes counted
+        # again, transactional writes double),
+        # reads at $0.125 per million. Count
+        # paid write units past any free
+        # allowance, whole units only. Set to
+        # null or 0 if the database is free or
+        # self-hosted. Price is per 1M units.
+        "db_write_price_per_1m_units_usd": 0.625,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1275,6 +1289,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "log_ingestion_price_per_gb_usd "
+            "must be a non-negative number"
+        )
+    db_write_price = config.get(
+        "db_write_price_per_1m_units_usd", 0.625)
+    if db_write_price is not None and (
+        isinstance(db_write_price, bool)
+        or not isinstance(db_write_price, (int, float))
+        or db_write_price < 0
+    ):
+        raise ValueError(
+            "db_write_price_per_1m_units_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2448,6 +2473,30 @@ def log_ingestion_cost(config, log_gb):
     return round(log_gb * price, 6)
 
 
+def db_write_cost(config, db_write_units):
+    """Per-million database write fee, in USD.
+
+    Missing price means the usual $0.625 per
+    1M write request units (AWS DynamoDB
+    on-demand lists $0.625 per million write
+    request units in us-east-1, one unit per
+    write up to 1 KB with index writes
+    counted again and transactional writes
+    double, reads $0.125 per million); null
+    means writes carry no fee. Count paid
+    write units past any free allowance,
+    whole units only. It bills on the cloud
+    account, so neither the batch lane,
+    service tier nor data residency changes
+    it.
+    """
+    price = config.get(
+        "db_write_price_per_1m_units_usd", 0.625)
+    if not db_write_units or not price:
+        return 0.0
+    return round(db_write_units * price / 1000000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2684,7 +2733,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           storage_gb_months=None,
           api_gateway_requests=None,
           queue_requests=None,
-          log_gb=None):
+          log_gb=None,
+          db_write_units=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3052,6 +3102,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service tier
     and data residency, and stacks with the
     queue fee.
+    db_write_units adds the per-million
+    database write fee (see db_write_cost):
+    paid write units bill flat apart from
+    any logs for the same task, owed with
+    unknown chat tokens, unchanged by batch
+    lane, service tier and data residency,
+    and stacks with the log fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3171,7 +3228,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + queue_cost(
                      config, queue_requests)
                  + log_ingestion_cost(
-                     config, log_gb), 6)
+                     config, log_gb)
+                 + db_write_cost(
+                     config, db_write_units), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3332,7 +3391,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + queue_cost(
                      config, queue_requests)
                  + log_ingestion_cost(
-                     config, log_gb), 6)
+                     config, log_gb)
+                 + db_write_cost(
+                     config, db_write_units), 6)
 
 
 def month_spent(records, now=None):
@@ -3403,7 +3464,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           storage_gb_months=None,
           api_gateway_requests=None,
           queue_requests=None,
-          log_gb=None):
+          log_gb=None,
+          db_write_units=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3880,6 +3942,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     cost, with the same baseline and budget
     treatment as the search fees. The log
     records "log_gb" and "log_cost_usd".
+    db_write_units: paid database write
+    request units this task will make,
+    priced at db_write_price_per_1m_units_usd
+    ($0.625 per 1M units by default) on top
+    of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "db_write_units" and "db_write_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4300,6 +4370,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "log_gb must be a "
             "non-negative number"
         )
+    if db_write_units is not None and (
+        isinstance(db_write_units, bool)
+        or not isinstance(db_write_units, int)
+        or db_write_units < 0
+    ):
+        raise ValueError(
+            "db_write_units must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4587,7 +4666,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           storage_gb_months=storage_gb_months,
                           api_gateway_requests=api_gateway_requests,
                           queue_requests=queue_requests,
-                          log_gb=log_gb)
+                          log_gb=log_gb,
+                          db_write_units=db_write_units)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4675,7 +4755,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           storage_gb_months=storage_gb_months,
                           api_gateway_requests=api_gateway_requests,
                           queue_requests=queue_requests,
-                          log_gb=log_gb)
+                          log_gb=log_gb,
+                          db_write_units=db_write_units)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5001,6 +5082,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["log_cost_usd"] = (
             log_ingestion_cost(
                 config, log_gb))
+    if db_write_units is not None:
+        record["db_write_units"] = (
+            db_write_units)
+        record["db_write_cost_usd"] = (
+            db_write_cost(
+                config, db_write_units))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -5082,7 +5169,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           storage_gb_months=None,
           api_gateway_requests=None,
           queue_requests=None,
-          log_gb=None):
+          log_gb=None,
+          db_write_units=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -5530,6 +5618,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "log_gb must be a "
             "non-negative number"
         )
+    if db_write_units is not None and (
+        isinstance(db_write_units, bool)
+        or not isinstance(db_write_units, int)
+        or db_write_units < 0
+    ):
+        raise ValueError(
+            "db_write_units must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5710,7 +5807,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           storage_gb_months=storage_gb_months,
                           api_gateway_requests=api_gateway_requests,
                           queue_requests=queue_requests,
-                          log_gb=log_gb)
+                          log_gb=log_gb,
+                          db_write_units=db_write_units)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -6173,6 +6271,14 @@ def summarise(records):
             r.get("log_cost_usd", 0.0)
             for r in records
         ), 4),
+        "db_write_units": sum(
+            r.get("db_write_units", 0)
+            for r in records
+        ),
+        "db_write_cost_usd": round(sum(
+            r.get("db_write_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -6282,7 +6388,9 @@ def cmd_route(args):
                        queue_requests=(
                            args.queue_requests),
                        log_gb=(
-                           args.log_gb))
+                           args.log_gb),
+                       db_write_units=(
+                           args.db_write_units))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -6717,6 +6825,14 @@ def cmd_route(args):
             f"(${record['log_cost_usd']:.4f} "
             "in log fees)"
         )
+    if record.get("db_write_units"):
+        print(
+            "database writes: "
+            f"{record['db_write_units']} "
+            "units "
+            f"(${record['db_write_cost_usd']:.4f} "
+            "in database write fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -6767,7 +6883,8 @@ def cmd_route(args):
             or record.get("storage_gb_months")
             or record.get("api_gateway_requests")
             or record.get("queue_requests")
-            or record.get("log_gb")):
+            or record.get("log_gb")
+            or record.get("db_write_units")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -6894,7 +7011,9 @@ def cmd_route_batch(args):
                        queue_requests=(
                            args.queue_requests),
                        log_gb=(
-                           args.log_gb))
+                           args.log_gb),
+                       db_write_units=(
+                           args.db_write_units))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -7344,6 +7463,14 @@ def cmd_stats(args):
             f"{summary['log_gb']} GB "
             f"(${summary['log_cost_usd']:.4f} "
             "in log fees)"
+        )
+    if summary.get("db_write_units"):
+        print(
+            "database writes: "
+            f"{summary['db_write_units']} "
+            "units "
+            f"(${summary['db_write_cost_usd']:.4f} "
+            "in database write fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -8025,6 +8152,18 @@ def main(argv=None):
                               "price_per_gb_usd, "
                               "$0.50 per GB by "
                               "default)")
+    p_route.add_argument("--db-write-units",
+                         type=int, default=None,
+                         help="Paid database "
+                              "write request "
+                              "units this task "
+                              "will make, priced "
+                              "per 1M units on "
+                              "top of chat tokens "
+                              "(db_write_price_"
+                              "per_1m_units_usd, "
+                              "$0.625 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -8486,6 +8625,16 @@ def main(argv=None):
                               "priced per GB on "
                               "top of chat tokens "
                               "($0.50 per GB by "
+                              "default)")
+    p_batch.add_argument("--db-write-units",
+                         type=int, default=None,
+                         help="Paid database "
+                              "write request "
+                              "units per task, "
+                              "priced per 1M "
+                              "units on top of "
+                              "chat tokens "
+                              "($0.625 per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
