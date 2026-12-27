@@ -7665,3 +7665,119 @@ def test_cli_api_gateway_requests_batch_and_stats(tmp_path):
     assert summary["api_gateway_requests"] == 2000000
     assert summary["api_gateway_cost_usd"] == 7.0
     assert router.summarise([])["api_gateway_requests"] == 0
+
+
+def test_estimate_cost_queue_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 2.5M paid
+    # message queue requests at $0.40 per 1M
+    # adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        queue_requests=2500000) == 1.0015
+    assert router.queue_cost(
+        config, 2500000) == 1.0
+    assert router.queue_cost(config, 0) == 0.0
+    assert router.queue_cost(config, None) == 0.0
+    config["queue_price_per_1m_requests_usd"] = 0.5
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        queue_requests=2500000) == 1.2515
+    for free in (None, 0):
+        config["queue_price_per_1m_requests_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            queue_requests=2500000) == 0.0015
+    del config["queue_price_per_1m_requests_usd"]
+    assert router.queue_cost(config, 2500000) == 1.0
+
+
+def test_queue_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        queue_requests=2500000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        queue_requests=2500000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        queue_requests=2500000) == 1.00165
+    # Queue stacks with gateway: 1M gateway
+    # requests at $3.50 per 1M adds $3.50.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        api_gateway_requests=1000000,
+        queue_requests=2500000) == 4.5015
+
+
+def test_route_queue_requests_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), queue_requests=2500000)
+    assert record["queue_requests"] == 2500000
+    assert record["queue_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "queue_requests" not in plain
+
+
+def test_queue_fee_with_unknown_tokens(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("dispatch the jobs", 0, config,
+                          str(log), queue_requests=2500000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("dispatch the jobs", 0, config,
+                     str(log), queue_requests=2500000)
+
+
+def test_queue_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "2500000", True, 1.5):
+        with pytest.raises(ValueError,
+                           match="queue_requests"):
+            router.route("fix the typo", 2000, config, str(log),
+                         queue_requests=bad)
+        with pytest.raises(ValueError,
+                           match="queue_requests"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log),
+                               queue_requests=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.4", True):
+        config["queue_price_per_1m_requests_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="queue_price_per_1m_requests"):
+            router.validate_config(config)
+
+
+def test_cli_queue_requests_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--queue-requests", "2500000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "message queue: 2500000 requests " \
+        "($1.0000 in queue fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("dispatch the jobs\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--queue-requests", "2500000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "message queue: 5000000 requests " \
+        "($2.0000 in queue fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["queue_requests"] == 5000000
+    assert summary["queue_cost_usd"] == 2.0
+    assert router.summarise([])["queue_requests"] == 0
