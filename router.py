@@ -607,6 +607,20 @@ def default_config():
         # to null or 0 if the queue is free or
         # self-hosted. Price is per 1M requests.
         "queue_price_per_1m_requests_usd": 0.4,
+        # An agent that logs its runs to a
+        # hosted log service pays per gigabyte
+        # ingested, apart from chat tokens and
+        # any queue or function doing the work:
+        # AWS CloudWatch Logs lists $0.50 per
+        # GB ingested in the Standard class
+        # ($0.25 in Infrequent Access), after
+        # 5 GB free a month, billed on the
+        # uncompressed bytes written. Count
+        # paid gigabytes past any free
+        # allowance, fractional pro rata. Set
+        # to null or 0 if logs are free or
+        # self-hosted. Price is per GB.
+        "log_ingestion_price_per_gb_usd": 0.5,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1250,6 +1264,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "queue_price_per_1m_requests_usd "
+            "must be a non-negative number"
+        )
+    log_price = config.get(
+        "log_ingestion_price_per_gb_usd", 0.5)
+    if log_price is not None and (
+        isinstance(log_price, bool)
+        or not isinstance(log_price, (int, float))
+        or log_price < 0
+    ):
+        raise ValueError(
+            "log_ingestion_price_per_gb_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2401,6 +2426,28 @@ def queue_cost(config, queue_requests):
     return round(queue_requests * price / 1000000, 6)
 
 
+def log_ingestion_cost(config, log_gb):
+    """Per-gigabyte log ingestion fee, in USD.
+
+    Missing price means the usual $0.50 per
+    GB (AWS CloudWatch Logs lists $0.50 per
+    GB ingested in the Standard class,
+    $0.25 in Infrequent Access, after 5 GB
+    free a month, on uncompressed bytes);
+    null means logging carries no fee.
+    Count paid gigabytes past any free
+    allowance, fractional pro rata. It
+    bills on the cloud account, so neither
+    the batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "log_ingestion_price_per_gb_usd", 0.5)
+    if not log_gb or not price:
+        return 0.0
+    return round(log_gb * price, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2636,7 +2683,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           function_gb_seconds=None,
           storage_gb_months=None,
           api_gateway_requests=None,
-          queue_requests=None):
+          queue_requests=None,
+          log_gb=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2996,6 +3044,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     tokens, unchanged by batch lane, service
     tier and data residency, and stacks with
     the gateway fee.
+    log_gb adds the per-gigabyte log
+    ingestion fee (see log_ingestion_cost):
+    paid gigabytes ingested bill flat apart
+    from any queue requests for the same
+    task, owed with unknown chat tokens,
+    unchanged by batch lane, service tier
+    and data residency, and stacks with the
+    queue fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3113,7 +3169,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + api_gateway_cost(
                      config, api_gateway_requests)
                  + queue_cost(
-                     config, queue_requests), 6)
+                     config, queue_requests)
+                 + log_ingestion_cost(
+                     config, log_gb), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3272,7 +3330,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + api_gateway_cost(
                      config, api_gateway_requests)
                  + queue_cost(
-                     config, queue_requests), 6)
+                     config, queue_requests)
+                 + log_ingestion_cost(
+                     config, log_gb), 6)
 
 
 def month_spent(records, now=None):
@@ -3342,7 +3402,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           function_gb_seconds=None,
           storage_gb_months=None,
           api_gateway_requests=None,
-          queue_requests=None):
+          queue_requests=None,
+          log_gb=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3812,6 +3873,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     baseline and budget treatment as the
     search fees. The log records
     "queue_requests" and "queue_cost_usd".
+    log_gb: paid gigabytes of logs this
+    task will ingest, priced at
+    log_ingestion_price_per_gb_usd ($0.50
+    per GB by default) on top of the token
+    cost, with the same baseline and budget
+    treatment as the search fees. The log
+    records "log_gb" and "log_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4223,6 +4291,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "queue_requests must be a "
             "non-negative whole number"
         )
+    if log_gb is not None and (
+        isinstance(log_gb, bool)
+        or not isinstance(log_gb, (int, float))
+        or log_gb < 0
+    ):
+        raise ValueError(
+            "log_gb must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4509,7 +4586,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           function_gb_seconds=function_gb_seconds,
                           storage_gb_months=storage_gb_months,
                           api_gateway_requests=api_gateway_requests,
-                          queue_requests=queue_requests)
+                          queue_requests=queue_requests,
+                          log_gb=log_gb)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4596,7 +4674,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           function_gb_seconds=function_gb_seconds,
                           storage_gb_months=storage_gb_months,
                           api_gateway_requests=api_gateway_requests,
-                          queue_requests=queue_requests)
+                          queue_requests=queue_requests,
+                          log_gb=log_gb)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4917,6 +4996,11 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["queue_cost_usd"] = (
             queue_cost(
                 config, queue_requests))
+    if log_gb is not None:
+        record["log_gb"] = log_gb
+        record["log_cost_usd"] = (
+            log_ingestion_cost(
+                config, log_gb))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4997,7 +5081,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           function_gb_seconds=None,
           storage_gb_months=None,
           api_gateway_requests=None,
-          queue_requests=None):
+          queue_requests=None,
+          log_gb=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -5436,6 +5521,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "queue_requests must be a "
             "non-negative whole number"
         )
+    if log_gb is not None and (
+        isinstance(log_gb, bool)
+        or not isinstance(log_gb, (int, float))
+        or log_gb < 0
+    ):
+        raise ValueError(
+            "log_gb must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5615,7 +5709,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           function_gb_seconds=function_gb_seconds,
                           storage_gb_months=storage_gb_months,
                           api_gateway_requests=api_gateway_requests,
-                          queue_requests=queue_requests)
+                          queue_requests=queue_requests,
+                          log_gb=log_gb)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -6071,6 +6166,13 @@ def summarise(records):
             r.get("queue_cost_usd", 0.0)
             for r in records
         ), 4),
+        "log_gb": round(sum(
+            r.get("log_gb", 0) for r in records
+        ), 6),
+        "log_cost_usd": round(sum(
+            r.get("log_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -6178,7 +6280,9 @@ def cmd_route(args):
                        api_gateway_requests=(
                            args.api_gateway_requests),
                        queue_requests=(
-                           args.queue_requests))
+                           args.queue_requests),
+                       log_gb=(
+                           args.log_gb))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -6606,6 +6710,13 @@ def cmd_route(args):
             f"(${record['queue_cost_usd']:.4f} "
             "in queue fees)"
         )
+    if record.get("log_gb"):
+        print(
+            "log ingestion: "
+            f"{record['log_gb']} GB "
+            f"(${record['log_cost_usd']:.4f} "
+            "in log fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -6655,7 +6766,8 @@ def cmd_route(args):
             or record.get("function_gb_seconds")
             or record.get("storage_gb_months")
             or record.get("api_gateway_requests")
-            or record.get("queue_requests")):
+            or record.get("queue_requests")
+            or record.get("log_gb")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -6780,7 +6892,9 @@ def cmd_route_batch(args):
                        api_gateway_requests=(
                            args.api_gateway_requests),
                        queue_requests=(
-                           args.queue_requests))
+                           args.queue_requests),
+                       log_gb=(
+                           args.log_gb))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -7223,6 +7337,13 @@ def cmd_stats(args):
             "requests "
             f"(${summary['queue_cost_usd']:.4f} "
             "in queue fees)"
+        )
+    if summary.get("log_gb"):
+        print(
+            "log ingestion: "
+            f"{summary['log_gb']} GB "
+            f"(${summary['log_cost_usd']:.4f} "
+            "in log fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -7893,6 +8014,17 @@ def main(argv=None):
                               "per_1m_requests_usd, "
                               "$0.40 per 1M by "
                               "default)")
+    p_route.add_argument("--log-gb",
+                         type=float, default=None,
+                         help="Paid gigabytes of "
+                              "logs this task will "
+                              "ingest, priced per "
+                              "GB on top of chat "
+                              "tokens "
+                              "(log_ingestion_"
+                              "price_per_gb_usd, "
+                              "$0.50 per GB by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -8346,6 +8478,14 @@ def main(argv=None):
                               "requests on top of "
                               "chat tokens "
                               "($0.40 per 1M by "
+                              "default)")
+    p_batch.add_argument("--log-gb",
+                         type=float, default=None,
+                         help="Paid gigabytes of "
+                              "logs per task, "
+                              "priced per GB on "
+                              "top of chat tokens "
+                              "($0.50 per GB by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
