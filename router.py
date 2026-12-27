@@ -593,6 +593,20 @@ def default_config():
         # to null or 0 if the gateway is free or
         # self-hosted. Price is per 1M requests.
         "api_gateway_price_per_1m_requests_usd": 3.5,
+        # An agent that dispatches work through
+        # a managed message queue pays per queue
+        # request, apart from chat tokens and
+        # any gateway or function handling the
+        # job: AWS SQS lists $0.40 per million
+        # standard queue requests ($0.50 for
+        # FIFO), after one million free requests
+        # a month, and every send, receive and
+        # delete counts, each 64 KB chunk of a
+        # payload counting again. Count paid
+        # requests past any free allowance. Set
+        # to null or 0 if the queue is free or
+        # self-hosted. Price is per 1M requests.
+        "queue_price_per_1m_requests_usd": 0.4,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1225,6 +1239,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "api_gateway_price_per_1m_requests_usd "
+            "must be a non-negative number"
+        )
+    queue_price = config.get(
+        "queue_price_per_1m_requests_usd", 0.4)
+    if queue_price is not None and (
+        isinstance(queue_price, bool)
+        or not isinstance(queue_price, (int, float))
+        or queue_price < 0
+    ):
+        raise ValueError(
+            "queue_price_per_1m_requests_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2354,6 +2379,28 @@ def api_gateway_cost(config, api_gateway_requests):
     return round(api_gateway_requests * price / 1000000, 6)
 
 
+def queue_cost(config, queue_requests):
+    """Per-million message queue request fee, in USD.
+
+    Missing price means the usual $0.40 per
+    1M requests (AWS SQS lists $0.40 per
+    million standard queue requests, $0.50
+    for FIFO, after one million free a
+    month; every send, receive and delete
+    counts, each 64 KB chunk again); null
+    means the queue carries no fee. Count
+    paid requests past any free allowance.
+    It bills on the cloud account, so
+    neither the batch lane, service tier
+    nor data residency changes it.
+    """
+    price = config.get(
+        "queue_price_per_1m_requests_usd", 0.4)
+    if not queue_requests or not price:
+        return 0.0
+    return round(queue_requests * price / 1000000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2588,7 +2635,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           egress_gb=None,
           function_gb_seconds=None,
           storage_gb_months=None,
-          api_gateway_requests=None):
+          api_gateway_requests=None,
+          queue_requests=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -2940,6 +2988,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service tier and
     data residency, and stacks with the
     storage fee.
+    queue_requests adds the per-million
+    message queue request fee (see
+    queue_cost): paid queue requests bill
+    flat apart from any gateway requests for
+    the same task, owed with unknown chat
+    tokens, unchanged by batch lane, service
+    tier and data residency, and stacks with
+    the gateway fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3055,7 +3111,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + storage_cost(
                      config, storage_gb_months)
                  + api_gateway_cost(
-                     config, api_gateway_requests), 6)
+                     config, api_gateway_requests)
+                 + queue_cost(
+                     config, queue_requests), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3212,7 +3270,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + storage_cost(
                      config, storage_gb_months)
                  + api_gateway_cost(
-                     config, api_gateway_requests), 6)
+                     config, api_gateway_requests)
+                 + queue_cost(
+                     config, queue_requests), 6)
 
 
 def month_spent(records, now=None):
@@ -3281,7 +3341,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           egress_gb=None,
           function_gb_seconds=None,
           storage_gb_months=None,
-          api_gateway_requests=None):
+          api_gateway_requests=None,
+          queue_requests=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -3743,6 +3804,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     search fees. The log records
     "api_gateway_requests" and
     "api_gateway_cost_usd".
+    queue_requests: paid message queue
+    requests this task will make, priced
+    at queue_price_per_1m_requests_usd
+    ($0.40 per 1M requests by default) on
+    top of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "queue_requests" and "queue_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4145,6 +4214,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "api_gateway_requests must be a "
             "non-negative whole number"
         )
+    if queue_requests is not None and (
+        isinstance(queue_requests, bool)
+        or not isinstance(queue_requests, int)
+        or queue_requests < 0
+    ):
+        raise ValueError(
+            "queue_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4430,7 +4508,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           egress_gb=egress_gb,
                           function_gb_seconds=function_gb_seconds,
                           storage_gb_months=storage_gb_months,
-                          api_gateway_requests=api_gateway_requests)
+                          api_gateway_requests=api_gateway_requests,
+                          queue_requests=queue_requests)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4516,7 +4595,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           egress_gb=egress_gb,
                           function_gb_seconds=function_gb_seconds,
                           storage_gb_months=storage_gb_months,
-                          api_gateway_requests=api_gateway_requests)
+                          api_gateway_requests=api_gateway_requests,
+                          queue_requests=queue_requests)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -4831,6 +4911,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["api_gateway_cost_usd"] = (
             api_gateway_cost(
                 config, api_gateway_requests))
+    if queue_requests is not None:
+        record["queue_requests"] = (
+            queue_requests)
+        record["queue_cost_usd"] = (
+            queue_cost(
+                config, queue_requests))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -4910,7 +4996,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           egress_gb=None,
           function_gb_seconds=None,
           storage_gb_months=None,
-          api_gateway_requests=None):
+          api_gateway_requests=None,
+          queue_requests=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -5340,6 +5427,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "api_gateway_requests must be a "
             "non-negative whole number"
         )
+    if queue_requests is not None and (
+        isinstance(queue_requests, bool)
+        or not isinstance(queue_requests, int)
+        or queue_requests < 0
+    ):
+        raise ValueError(
+            "queue_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5518,7 +5614,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           egress_gb=egress_gb,
                           function_gb_seconds=function_gb_seconds,
                           storage_gb_months=storage_gb_months,
-                          api_gateway_requests=api_gateway_requests)
+                          api_gateway_requests=api_gateway_requests,
+                          queue_requests=queue_requests)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -5966,6 +6063,14 @@ def summarise(records):
             r.get("api_gateway_cost_usd", 0.0)
             for r in records
         ), 4),
+        "queue_requests": sum(
+            r.get("queue_requests", 0)
+            for r in records
+        ),
+        "queue_cost_usd": round(sum(
+            r.get("queue_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -6071,7 +6176,9 @@ def cmd_route(args):
                        storage_gb_months=(
                            args.storage_gb_months),
                        api_gateway_requests=(
-                           args.api_gateway_requests))
+                           args.api_gateway_requests),
+                       queue_requests=(
+                           args.queue_requests))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -6491,6 +6598,14 @@ def cmd_route(args):
             f"(${record['api_gateway_cost_usd']:.4f} "
             "in gateway fees)"
         )
+    if record.get("queue_requests"):
+        print(
+            "message queue: "
+            f"{record['queue_requests']} "
+            "requests "
+            f"(${record['queue_cost_usd']:.4f} "
+            "in queue fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -6539,7 +6654,8 @@ def cmd_route(args):
             or record.get("egress_gb")
             or record.get("function_gb_seconds")
             or record.get("storage_gb_months")
-            or record.get("api_gateway_requests")):
+            or record.get("api_gateway_requests")
+            or record.get("queue_requests")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -6662,7 +6778,9 @@ def cmd_route_batch(args):
                        storage_gb_months=(
                            args.storage_gb_months),
                        api_gateway_requests=(
-                           args.api_gateway_requests))
+                           args.api_gateway_requests),
+                       queue_requests=(
+                           args.queue_requests))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -7097,6 +7215,14 @@ def cmd_stats(args):
             "requests "
             f"(${summary['api_gateway_cost_usd']:.4f} "
             "in gateway fees)"
+        )
+    if summary.get("queue_requests"):
+        print(
+            "message queue: "
+            f"{summary['queue_requests']} "
+            "requests "
+            f"(${summary['queue_cost_usd']:.4f} "
+            "in queue fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -7756,6 +7882,17 @@ def main(argv=None):
                               "per_1m_requests_usd, "
                               "$3.50 per 1M by "
                               "default)")
+    p_route.add_argument("--queue-requests",
+                         type=int, default=None,
+                         help="Paid message queue "
+                              "requests this task "
+                              "will make, priced "
+                              "per 1M requests on "
+                              "top of chat tokens "
+                              "(queue_price_"
+                              "per_1m_requests_usd, "
+                              "$0.40 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -8200,6 +8337,15 @@ def main(argv=None):
                               "requests on top of "
                               "chat tokens "
                               "($3.50 per 1M by "
+                              "default)")
+    p_batch.add_argument("--queue-requests",
+                         type=int, default=None,
+                         help="Paid message queue "
+                              "requests per task, "
+                              "priced per 1M "
+                              "requests on top of "
+                              "chat tokens "
+                              "($0.40 per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
