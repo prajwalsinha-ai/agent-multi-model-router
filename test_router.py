@@ -7992,3 +7992,115 @@ def test_cli_db_write_units_batch_and_stats(tmp_path):
     assert summary["db_write_units"] == 3200000
     assert summary["db_write_cost_usd"] == 2.0
     assert router.summarise([])["db_write_units"] == 0
+
+
+def test_estimate_cost_db_read_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 8M paid
+    # database read units at $0.125 per 1M adds
+    # $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        db_read_units=8000000) == 1.0015
+    assert router.db_read_cost(config, 8000000) == 1.0
+    assert router.db_read_cost(config, 0) == 0.0
+    assert router.db_read_cost(config, None) == 0.0
+    # Eventually consistent reads bill half a
+    # unit, so fractional units price pro rata.
+    assert router.db_read_cost(config, 0.5) == 0.0
+    assert router.db_read_cost(config, 4000000.5) == 0.500000
+    config["db_read_price_per_1m_units_usd"] = 0.25
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        db_read_units=8000000) == 2.0015
+    for free in (None, 0):
+        config["db_read_price_per_1m_units_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            db_read_units=8000000) == 0.0015
+    del config["db_read_price_per_1m_units_usd"]
+    assert router.db_read_cost(config, 8000000) == 1.0
+
+
+def test_db_read_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        db_read_units=8000000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        db_read_units=8000000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        db_read_units=8000000) == 1.00165
+    # Reads stack with writes: 1.6M write units
+    # at $0.625 per 1M adds another $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        db_write_units=1600000,
+        db_read_units=8000000) == 2.0015
+
+
+def test_route_db_read_units_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), db_read_units=8000000)
+    assert record["db_read_units"] == 8000000
+    assert record["db_read_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "db_read_units" not in plain
+
+
+def test_db_read_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("reload the run state", 0, config,
+                          str(log), db_read_units=8000000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("reload the run state", 0, config,
+                     str(log), db_read_units=8000000)
+
+
+def test_db_read_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, -0.5, "8000000", True):
+        with pytest.raises(ValueError, match="db_read_units"):
+            router.route("fix the typo", 2000, config, str(log),
+                         db_read_units=bad)
+        with pytest.raises(ValueError, match="db_read_units"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), db_read_units=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.125", True):
+        config["db_read_price_per_1m_units_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="db_read_price_per_1m_units"):
+            router.validate_config(config)
+
+
+def test_cli_db_read_units_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--db-read-units", "8000000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "database reads: 8000000.0 units " \
+        "($1.0000 in database read fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("reload the run state\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--db-read-units", "8000000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "database reads: 16000000.0 units " \
+        "($2.0000 in database read fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["db_read_units"] == 16000000
+    assert summary["db_read_cost_usd"] == 2.0
+    assert router.summarise([])["db_read_units"] == 0
