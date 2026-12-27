@@ -1007,6 +1007,21 @@ estimated cost: $1.0015
 
 The rate is `log_ingestion_price_per_gb_usd` in `router.json` (0.5 by default; set 0.25 for Infrequent Access, your provider's per-GB rate, or `null`/`0` if logs are free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline logs the same gigabytes, so the saving still measures routing alone, and log and queue fees stack when dispatched jobs log their traces. The log records `log_gb` and `log_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals log ingestion and its fees.
 
+### Database write fees
+
+An agent that keeps its state or memory in a hosted database pays per write, apart from the chat tokens and apart from any logs it writes: AWS DynamoDB on-demand lists $0.625 per million write request units in us-east-1 (one unit per write up to 1 KB, index writes counted again, transactional writes double) and $0.125 per million read request units, so a chatty agent saving every step can spend more on writes than on tokens. Count paid write units past any free allowance, whole units only, with `--db-write-units`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --db-write-units 1600000
+```
+
+```text
+database writes: 1600000 units ($1.0000 in database write fees)
+estimated cost: $1.0015
+```
+
+The rate is `db_write_price_per_1m_units_usd` in `router.json` (0.625 by default; set your provider's per-million write rate, or `null`/`0` if the database is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline makes the same writes, so the saving still measures routing alone, and database write and log fees stack when a run saves state and logs its traces. The log records `db_write_units` and `db_write_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals database write units and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -1190,7 +1205,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-451 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, api-gateway-request, message-queue-request, log-ingestion, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+457 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, api-gateway-request, message-queue-request, log-ingestion, database-write, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
