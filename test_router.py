@@ -7781,3 +7781,107 @@ def test_cli_queue_requests_batch_and_stats(tmp_path):
     assert summary["queue_requests"] == 5000000
     assert summary["queue_cost_usd"] == 2.0
     assert router.summarise([])["queue_requests"] == 0
+
+
+def test_estimate_cost_log_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 2 paid
+    # gigabytes of log ingestion at $0.50 per
+    # GB adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config, log_gb=2) == 1.0015
+    assert router.log_ingestion_cost(config, 2) == 1.0
+    assert router.log_ingestion_cost(config, 0) == 0.0
+    assert router.log_ingestion_cost(config, None) == 0.0
+    config["log_ingestion_price_per_gb_usd"] = 0.25
+    assert router.estimate_cost(
+        "cheap", 2000, config, log_gb=2) == 0.5015
+    for free in (None, 0):
+        config["log_ingestion_price_per_gb_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config, log_gb=2) == 0.0015
+    del config["log_ingestion_price_per_gb_usd"]
+    assert router.log_ingestion_cost(config, 2) == 1.0
+
+
+def test_log_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        log_gb=2) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        log_gb=2) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        log_gb=2) == 1.00165
+    # Logs stack with queue: 2.5M queue requests
+    # at $0.40 per 1M adds another $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        queue_requests=2500000, log_gb=2) == 2.0015
+
+
+def test_route_log_gb_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), log_gb=2)
+    assert record["log_gb"] == 2
+    assert record["log_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "log_gb" not in plain
+
+
+def test_log_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("log the run", 0, config,
+                          str(log), log_gb=2)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("log the run", 0, config,
+                     str(log), log_gb=2)
+
+
+def test_log_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "2", True):
+        with pytest.raises(ValueError, match="log_gb"):
+            router.route("fix the typo", 2000, config, str(log),
+                         log_gb=bad)
+        with pytest.raises(ValueError, match="log_gb"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), log_gb=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.5", True):
+        config["log_ingestion_price_per_gb_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="log_ingestion_price_per_gb"):
+            router.validate_config(config)
+
+
+def test_cli_log_gb_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--log-gb", "2", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "log ingestion: 2.0 GB " \
+        "($1.0000 in log fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("log the run\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--log-gb", "2",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "log ingestion: 4.0 GB " \
+        "($2.0000 in log fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["log_gb"] == 4.0
+    assert summary["log_cost_usd"] == 2.0
+    assert router.summarise([])["log_gb"] == 0
