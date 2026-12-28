@@ -691,6 +691,20 @@ def default_config():
         # only. Set to null or 0 if push is
         # free. Price is per 1M notifications.
         "push_price_per_1m_notifications_usd": 0.5,
+        # Every web request in front of an
+        # agent can bill for firewall
+        # inspection, apart from chat tokens
+        # and push deliveries: AWS WAF lists
+        # $0.60 per million requests it
+        # inspects, allowed or blocked alike,
+        # with premium protections adding
+        # $5.00 per million. Count inspected
+        # requests only, whole requests only.
+        # Set the price to 5.6 for premium
+        # requests, or null or 0 if there is
+        # no firewall fee. Price is per 1M
+        # requests.
+        "waf_price_per_1m_requests_usd": 0.6,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1400,6 +1414,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "push_price_per_1m_notifications_usd "
+            "must be a non-negative number"
+        )
+    waf_price = config.get(
+        "waf_price_per_1m_requests_usd", 0.6)
+    if waf_price is not None and (
+        isinstance(waf_price, bool)
+        or not isinstance(waf_price, (int, float))
+        or waf_price < 0
+    ):
+        raise ValueError(
+            "waf_price_per_1m_requests_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2692,6 +2717,29 @@ def push_notification_cost(config, push_notifications):
     return round(push_notifications * price / 1000000, 6)
 
 
+def waf_cost(config, waf_requests):
+    """Per-million WAF inspection fee, in USD.
+
+    Missing price means the usual $0.60 per
+    1M requests (AWS WAF lists $0.60 per
+    million requests its web ACLs inspect,
+    whatever action they take, so blocked
+    requests bill too, and premium
+    protections add $5.00 per million);
+    null means inspected requests carry no
+    fee. Count inspected requests only,
+    whole requests only. It bills on the
+    cloud account, so neither the batch
+    lane, service tier nor data residency
+    changes it.
+    """
+    price = config.get(
+        "waf_price_per_1m_requests_usd", 0.6)
+    if not waf_requests or not price:
+        return 0.0
+    return round(waf_requests * price / 1000000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2933,7 +2981,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           db_read_units=None,
           dns_queries=None,
           event_bus_events=None,
-          push_notifications=None):
+          push_notifications=None,
+          waf_requests=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3339,6 +3388,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service tier
     and data residency, and stacks with
     the event-bus fee.
+    waf_requests adds the per-million WAF
+    inspection fee (see waf_cost):
+    inspected requests bill flat apart
+    from any push notifications for the
+    same task, owed with unknown chat
+    tokens, unchanged by batch lane,
+    service tier and data residency, and
+    stacks with the push fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3468,7 +3525,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + event_bus_cost(
                      config, event_bus_events)
                  + push_notification_cost(
-                     config, push_notifications), 6)
+                     config, push_notifications)
+                 + waf_cost(
+                     config, waf_requests), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3639,7 +3698,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + event_bus_cost(
                      config, event_bus_events)
                  + push_notification_cost(
-                     config, push_notifications), 6)
+                     config, push_notifications)
+                 + waf_cost(
+                     config, waf_requests), 6)
 
 
 def month_spent(records, now=None):
@@ -3715,7 +3776,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           db_read_units=None,
           dns_queries=None,
           event_bus_events=None,
-          push_notifications=None):
+          push_notifications=None,
+          waf_requests=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4236,6 +4298,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     treatment as the search fees. The
     log records "push_notifications" and
     "push_notification_cost_usd".
+    waf_requests: web requests a firewall
+    will inspect for this task, priced at
+    waf_price_per_1m_requests_usd ($0.60
+    per 1M requests by default) on top
+    of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "waf_requests" and "waf_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4701,6 +4771,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "push_notifications must be a "
             "non-negative whole number"
         )
+    if waf_requests is not None and (
+        isinstance(waf_requests, bool)
+        or not isinstance(waf_requests, int)
+        or waf_requests < 0
+    ):
+        raise ValueError(
+            "waf_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4993,7 +5072,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           db_read_units=db_read_units,
                           dns_queries=dns_queries,
                           event_bus_events=event_bus_events,
-                          push_notifications=push_notifications)
+                          push_notifications=push_notifications,
+                          waf_requests=waf_requests)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5086,7 +5166,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           db_read_units=db_read_units,
                           dns_queries=dns_queries,
                           event_bus_events=event_bus_events,
-                          push_notifications=push_notifications)
+                          push_notifications=push_notifications,
+                          waf_requests=waf_requests)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5442,6 +5523,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["push_notification_cost_usd"] = (
             push_notification_cost(
                 config, push_notifications))
+    if waf_requests is not None:
+        record["waf_requests"] = (
+            waf_requests)
+        record["waf_cost_usd"] = (
+            waf_cost(
+                config, waf_requests))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -5528,7 +5615,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           db_read_units=None,
           dns_queries=None,
           event_bus_events=None,
-          push_notifications=None):
+          push_notifications=None,
+          waf_requests=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6021,6 +6109,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "push_notifications must be a "
             "non-negative whole number"
         )
+    if waf_requests is not None and (
+        isinstance(waf_requests, bool)
+        or not isinstance(waf_requests, int)
+        or waf_requests < 0
+    ):
+        raise ValueError(
+            "waf_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -6206,7 +6303,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           db_read_units=db_read_units,
                           dns_queries=dns_queries,
                           event_bus_events=event_bus_events,
-                          push_notifications=push_notifications)
+                          push_notifications=push_notifications,
+                          waf_requests=waf_requests)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -6709,6 +6807,14 @@ def summarise(records):
             r.get("push_notification_cost_usd", 0.0)
             for r in records
         ), 4),
+        "waf_requests": sum(
+            r.get("waf_requests", 0)
+            for r in records
+        ),
+        "waf_cost_usd": round(sum(
+            r.get("waf_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -6828,7 +6934,9 @@ def cmd_route(args):
                        event_bus_events=(
                            args.event_bus_events),
                        push_notifications=(
-                           args.push_notifications))
+                           args.push_notifications),
+                       waf_requests=(
+                           args.waf_requests))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -7303,6 +7411,14 @@ def cmd_route(args):
             f"(${record['push_notification_cost_usd']:.4f} "
             "in push fees)"
         )
+    if record.get("waf_requests"):
+        print(
+            "waf requests: "
+            f"{record['waf_requests']} "
+            "requests "
+            f"(${record['waf_cost_usd']:.4f} "
+            "in waf fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -7358,7 +7474,8 @@ def cmd_route(args):
             or record.get("db_read_units")
             or record.get("dns_queries")
             or record.get("event_bus_events")
-            or record.get("push_notifications")):
+            or record.get("push_notifications")
+            or record.get("waf_requests")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -7495,7 +7612,9 @@ def cmd_route_batch(args):
                        event_bus_events=(
                            args.event_bus_events),
                        push_notifications=(
-                           args.push_notifications))
+                           args.push_notifications),
+                       waf_requests=(
+                           args.waf_requests))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -7985,6 +8104,14 @@ def cmd_stats(args):
             "notifications "
             f"(${summary['push_notification_cost_usd']:.4f} "
             "in push fees)"
+        )
+    if summary.get("waf_requests"):
+        print(
+            "waf requests: "
+            f"{summary['waf_requests']} "
+            "requests "
+            f"(${summary['waf_cost_usd']:.4f} "
+            "in waf fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -8727,6 +8854,19 @@ def main(argv=None):
                               "1m_notifications_"
                               "usd, $0.50 per 1M "
                               "by default)")
+    p_route.add_argument("--waf-requests",
+                         type=int, default=None,
+                         help="Web requests a "
+                              "firewall will "
+                              "inspect for this "
+                              "task, priced per "
+                              "1M requests on "
+                              "top of chat "
+                              "tokens "
+                              "(waf_price_per_"
+                              "1m_requests_usd, "
+                              "$0.60 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -9236,6 +9376,16 @@ def main(argv=None):
                               "notifications on "
                               "top of chat tokens "
                               "($0.50 per 1M by "
+                              "default)")
+    p_batch.add_argument("--waf-requests",
+                         type=int, default=None,
+                         help="Firewall-"
+                              "inspected web "
+                              "requests per "
+                              "task, priced per "
+                              "1M requests on "
+                              "top of chat tokens "
+                              "($0.60 per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
