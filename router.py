@@ -650,6 +650,20 @@ def default_config():
         # to null or 0 if the database is free
         # or self-hosted. Price is per 1M units.
         "db_read_price_per_1m_units_usd": 0.125,
+        # Every hostname an agent looks up
+        # can bill per DNS query, apart from
+        # chat tokens and the database reads
+        # behind the service: AWS Route 53
+        # lists $0.40 per million standard
+        # queries for the first billion a
+        # month ($0.20 after, latency routing
+        # $0.60, geolocation $0.70), while
+        # alias queries to AWS resources and
+        # private-zone queries are free.
+        # Count paid queries only, whole
+        # queries only. Set to null or 0 if
+        # DNS is free. Price is per 1M queries.
+        "dns_price_per_1m_queries_usd": 0.4,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1326,6 +1340,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "db_read_price_per_1m_units_usd "
+            "must be a non-negative number"
+        )
+    dns_price = config.get(
+        "dns_price_per_1m_queries_usd", 0.4)
+    if dns_price is not None and (
+        isinstance(dns_price, bool)
+        or not isinstance(dns_price, (int, float))
+        or dns_price < 0
+    ):
+        raise ValueError(
+            "dns_price_per_1m_queries_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2548,6 +2573,30 @@ def db_read_cost(config, db_read_units):
     return round(db_read_units * price / 1000000, 6)
 
 
+def dns_cost(config, dns_queries):
+    """Per-million DNS query fee, in USD.
+
+    Missing price means the usual $0.40 per
+    1M standard queries (AWS Route 53 lists
+    $0.40 per million standard queries for
+    the first billion a month, $0.20 after,
+    latency routing $0.60 and geolocation
+    $0.70, with alias queries to AWS
+    resources and private-zone queries
+    free); null means queries carry no
+    fee. Count paid queries only, whole
+    queries only. It bills on the cloud
+    account, so neither the batch lane,
+    service tier nor data residency
+    changes it.
+    """
+    price = config.get(
+        "dns_price_per_1m_queries_usd", 0.4)
+    if not dns_queries or not price:
+        return 0.0
+    return round(dns_queries * price / 1000000, 6)
+
+
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
@@ -2786,7 +2835,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           queue_requests=None,
           log_gb=None,
           db_write_units=None,
-          db_read_units=None):
+          db_read_units=None,
+          dns_queries=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3168,6 +3218,13 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unknown chat tokens, unchanged by batch
     lane, service tier and data residency,
     and stacks with the write fee.
+    dns_queries adds the per-million DNS
+    query fee (see dns_cost): paid queries
+    bill flat apart from any database reads
+    for the same task, owed with unknown
+    chat tokens, unchanged by batch lane,
+    service tier and data residency, and
+    stacks with the database read fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3291,7 +3348,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + db_write_cost(
                      config, db_write_units)
                  + db_read_cost(
-                     config, db_read_units), 6)
+                     config, db_read_units)
+                 + dns_cost(
+                     config, dns_queries), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3456,7 +3515,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + db_write_cost(
                      config, db_write_units)
                  + db_read_cost(
-                     config, db_read_units), 6)
+                     config, db_read_units)
+                 + dns_cost(
+                     config, dns_queries), 6)
 
 
 def month_spent(records, now=None):
@@ -3529,7 +3590,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           queue_requests=None,
           log_gb=None,
           db_write_units=None,
-          db_read_units=None):
+          db_read_units=None,
+          dns_queries=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4022,6 +4084,14 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     baseline and budget treatment as the
     search fees. The log records
     "db_read_units" and "db_read_cost_usd".
+    dns_queries: paid DNS queries this
+    task will make, priced at
+    dns_price_per_1m_queries_usd ($0.40
+    per 1M queries by default) on top of
+    the token cost, with the same baseline
+    and budget treatment as the search
+    fees. The log records "dns_queries"
+    and "dns_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4460,6 +4530,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "db_read_units must be a "
             "non-negative number"
         )
+    if dns_queries is not None and (
+        isinstance(dns_queries, bool)
+        or not isinstance(dns_queries, int)
+        or dns_queries < 0
+    ):
+        raise ValueError(
+            "dns_queries must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -4749,7 +4828,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           queue_requests=queue_requests,
                           log_gb=log_gb,
                           db_write_units=db_write_units,
-                          db_read_units=db_read_units)
+                          db_read_units=db_read_units,
+                          dns_queries=dns_queries)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -4839,7 +4919,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           queue_requests=queue_requests,
                           log_gb=log_gb,
                           db_write_units=db_write_units,
-                          db_read_units=db_read_units)
+                          db_read_units=db_read_units,
+                          dns_queries=dns_queries)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5177,6 +5258,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["db_read_cost_usd"] = (
             db_read_cost(
                 config, db_read_units))
+    if dns_queries is not None:
+        record["dns_queries"] = (
+            dns_queries)
+        record["dns_cost_usd"] = (
+            dns_cost(
+                config, dns_queries))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -5260,7 +5347,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           queue_requests=None,
           log_gb=None,
           db_write_units=None,
-          db_read_units=None):
+          db_read_units=None,
+          dns_queries=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -5726,6 +5814,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "db_read_units must be a "
             "non-negative number"
         )
+    if dns_queries is not None and (
+        isinstance(dns_queries, bool)
+        or not isinstance(dns_queries, int)
+        or dns_queries < 0
+    ):
+        raise ValueError(
+            "dns_queries must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5908,7 +6005,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           queue_requests=queue_requests,
                           log_gb=log_gb,
                           db_write_units=db_write_units,
-                          db_read_units=db_read_units)
+                          db_read_units=db_read_units,
+                          dns_queries=dns_queries)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -6387,6 +6485,14 @@ def summarise(records):
             r.get("db_read_cost_usd", 0.0)
             for r in records
         ), 4),
+        "dns_queries": sum(
+            r.get("dns_queries", 0)
+            for r in records
+        ),
+        "dns_cost_usd": round(sum(
+            r.get("dns_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -6500,7 +6606,9 @@ def cmd_route(args):
                        db_write_units=(
                            args.db_write_units),
                        db_read_units=(
-                           args.db_read_units))
+                           args.db_read_units),
+                       dns_queries=(
+                           args.dns_queries))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -6951,6 +7059,14 @@ def cmd_route(args):
             f"(${record['db_read_cost_usd']:.4f} "
             "in database read fees)"
         )
+    if record.get("dns_queries"):
+        print(
+            "dns queries: "
+            f"{record['dns_queries']} "
+            "queries "
+            f"(${record['dns_cost_usd']:.4f} "
+            "in dns fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -7003,7 +7119,8 @@ def cmd_route(args):
             or record.get("queue_requests")
             or record.get("log_gb")
             or record.get("db_write_units")
-            or record.get("db_read_units")):
+            or record.get("db_read_units")
+            or record.get("dns_queries")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -7134,7 +7251,9 @@ def cmd_route_batch(args):
                        db_write_units=(
                            args.db_write_units),
                        db_read_units=(
-                           args.db_read_units))
+                           args.db_read_units),
+                       dns_queries=(
+                           args.dns_queries))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -7600,6 +7719,14 @@ def cmd_stats(args):
             "units "
             f"(${summary['db_read_cost_usd']:.4f} "
             "in database read fees)"
+        )
+    if summary.get("dns_queries"):
+        print(
+            "dns queries: "
+            f"{summary['dns_queries']} "
+            "queries "
+            f"(${summary['dns_cost_usd']:.4f} "
+            "in dns fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -8305,6 +8432,17 @@ def main(argv=None):
                               "per_1m_units_usd, "
                               "$0.125 per 1M by "
                               "default)")
+    p_route.add_argument("--dns-queries",
+                         type=int, default=None,
+                         help="Paid DNS "
+                              "queries this task "
+                              "will make, priced "
+                              "per 1M queries on "
+                              "top of chat tokens "
+                              "(dns_price_"
+                              "per_1m_queries_usd, "
+                              "$0.40 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -8786,6 +8924,15 @@ def main(argv=None):
                               "units on top of "
                               "chat tokens "
                               "($0.125 per 1M by "
+                              "default)")
+    p_batch.add_argument("--dns-queries",
+                         type=int, default=None,
+                         help="Paid DNS "
+                              "queries per task, "
+                              "priced per 1M "
+                              "queries on top of "
+                              "chat tokens "
+                              "($0.40 per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
