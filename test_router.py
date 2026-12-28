@@ -8104,3 +8104,110 @@ def test_cli_db_read_units_batch_and_stats(tmp_path):
     assert summary["db_read_units"] == 16000000
     assert summary["db_read_cost_usd"] == 2.0
     assert router.summarise([])["db_read_units"] == 0
+
+
+def test_estimate_cost_dns_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 2.5M paid
+    # DNS queries at $0.40 per 1M adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        dns_queries=2500000) == 1.0015
+    assert router.dns_cost(config, 2500000) == 1.0
+    assert router.dns_cost(config, 0) == 0.0
+    assert router.dns_cost(config, None) == 0.0
+    config["dns_price_per_1m_queries_usd"] = 0.8
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        dns_queries=2500000) == 2.0015
+    for free in (None, 0):
+        config["dns_price_per_1m_queries_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            dns_queries=2500000) == 0.0015
+    del config["dns_price_per_1m_queries_usd"]
+    assert router.dns_cost(config, 2500000) == 1.0
+
+
+def test_dns_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        dns_queries=2500000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        dns_queries=2500000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        dns_queries=2500000) == 1.00165
+    # DNS stacks with database reads: 8M read
+    # units at $0.125 per 1M adds another $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        db_read_units=8000000,
+        dns_queries=2500000) == 2.0015
+
+
+def test_route_dns_queries_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), dns_queries=2500000)
+    assert record["dns_queries"] == 2500000
+    assert record["dns_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "dns_queries" not in plain
+
+
+def test_dns_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("resolve the service names", 0, config,
+                          str(log), dns_queries=2500000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("resolve the service names", 0, config,
+                     str(log), dns_queries=2500000)
+
+
+def test_dns_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "2500000", True):
+        with pytest.raises(ValueError, match="dns_queries"):
+            router.route("fix the typo", 2000, config, str(log),
+                         dns_queries=bad)
+        with pytest.raises(ValueError, match="dns_queries"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), dns_queries=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.4", True):
+        config["dns_price_per_1m_queries_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="dns_price_per_1m_queries"):
+            router.validate_config(config)
+
+
+def test_cli_dns_queries_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--dns-queries", "2500000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "dns queries: 2500000 queries " \
+        "($1.0000 in dns fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("resolve the service names\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--dns-queries", "2500000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "dns queries: 5000000 queries " \
+        "($2.0000 in dns fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["dns_queries"] == 5000000
+    assert summary["dns_cost_usd"] == 2.0
+    assert router.summarise([])["dns_queries"] == 0
