@@ -8425,3 +8425,110 @@ def test_cli_push_notifications_batch_and_stats(tmp_path):
     assert summary["push_notifications"] == 4000000
     assert summary["push_notification_cost_usd"] == 2.0
     assert router.summarise([])["push_notifications"] == 0
+
+
+def test_estimate_cost_waf_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 5M inspected
+    # requests at $0.60 per 1M adds $3.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        waf_requests=5000000) == 3.0015
+    assert router.waf_cost(config, 5000000) == 3.0
+    assert router.waf_cost(config, 0) == 0.0
+    assert router.waf_cost(config, None) == 0.0
+    config["waf_price_per_1m_requests_usd"] = 1.0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        waf_requests=5000000) == 5.0015
+    for free in (None, 0):
+        config["waf_price_per_1m_requests_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            waf_requests=5000000) == 0.0015
+    del config["waf_price_per_1m_requests_usd"]
+    assert router.waf_cost(config, 5000000) == 3.0
+
+
+def test_waf_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        waf_requests=5000000) == 3.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        waf_requests=5000000) == 3.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        waf_requests=5000000) == 3.00165
+    # WAF stacks with push: 2M notifications
+    # at $0.50 per 1M adds another $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        push_notifications=2000000,
+        waf_requests=5000000) == 4.0015
+
+
+def test_route_waf_requests_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), waf_requests=5000000)
+    assert record["waf_requests"] == 5000000
+    assert record["waf_cost_usd"] == 3.0
+    assert record["estimated_cost_usd"] == 3.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "waf_requests" not in plain
+
+
+def test_waf_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("serve the endpoint", 0, config,
+                          str(log), waf_requests=5000000)
+    assert record["estimated_cost_usd"] == 3.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 2.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("serve the endpoint", 0, config,
+                     str(log), waf_requests=5000000)
+
+
+def test_waf_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "5000000", True):
+        with pytest.raises(ValueError, match="waf_requests"):
+            router.route("fix the typo", 2000, config, str(log),
+                         waf_requests=bad)
+        with pytest.raises(ValueError, match="waf_requests"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), waf_requests=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.6", True):
+        config["waf_price_per_1m_requests_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="waf_price_per_1m_requests"):
+            router.validate_config(config)
+
+
+def test_cli_waf_requests_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--waf-requests", "5000000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "waf requests: 5000000 requests " \
+        "($3.0000 in waf fees)" in out.stdout
+    assert "estimated cost: $3.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("serve the endpoint\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--waf-requests", "5000000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "waf requests: 10000000 requests " \
+        "($6.0000 in waf fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["waf_requests"] == 10000000
+    assert summary["waf_cost_usd"] == 6.0
+    assert router.summarise([])["waf_requests"] == 0
