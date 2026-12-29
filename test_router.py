@@ -8639,3 +8639,110 @@ def test_cli_workflow_transitions_batch_and_stats(tmp_path):
     assert summary["workflow_transitions"] == 80000
     assert summary["workflow_cost_usd"] == 2.0
     assert router.summarise([])["workflow_transitions"] == 0
+
+
+def test_estimate_cost_storage_write_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 200,000 write
+    # requests at $5.00 per 1M adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        storage_write_requests=200000) == 1.0015
+    assert router.storage_write_cost(config, 200000) == 1.0
+    assert router.storage_write_cost(config, 0) == 0.0
+    assert router.storage_write_cost(config, None) == 0.0
+    config["storage_write_price_per_1m_requests_usd"] = 10.0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        storage_write_requests=200000) == 2.0015
+    for free in (None, 0):
+        config["storage_write_price_per_1m_requests_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            storage_write_requests=200000) == 0.0015
+    del config["storage_write_price_per_1m_requests_usd"]
+    assert router.storage_write_cost(config, 200000) == 1.0
+
+
+def test_storage_write_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        storage_write_requests=200000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        storage_write_requests=200000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        storage_write_requests=200000) == 1.00165
+    # Storage writes stack with workflow: 40,000 paid
+    # transitions at $25.00 per 1M adds another $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        workflow_transitions=40000,
+        storage_write_requests=200000) == 2.0015
+
+
+def test_route_storage_write_requests_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), storage_write_requests=200000)
+    assert record["storage_write_requests"] == 200000
+    assert record["storage_write_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "storage_write_requests" not in plain
+
+
+def test_storage_write_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("write the output files", 0, config,
+                          str(log), storage_write_requests=200000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("write the output files", 0, config,
+                     str(log), storage_write_requests=200000)
+
+
+def test_storage_write_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "200000", True):
+        with pytest.raises(ValueError, match="storage_write_requests"):
+            router.route("fix the typo", 2000, config, str(log),
+                         storage_write_requests=bad)
+        with pytest.raises(ValueError, match="storage_write_requests"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), storage_write_requests=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "5.0", True):
+        config["storage_write_price_per_1m_requests_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="storage_write_price_per_1m_requests"):
+            router.validate_config(config)
+
+
+def test_cli_storage_write_requests_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--storage-write-requests", "200000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "storage write requests: 200000 requests " \
+        "($1.0000 in storage write fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("write the output files\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--storage-write-requests", "200000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "storage write requests: 400000 requests " \
+        "($2.0000 in storage write fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["storage_write_requests"] == 400000
+    assert summary["storage_write_cost_usd"] == 2.0
+    assert router.summarise([])["storage_write_requests"] == 0
