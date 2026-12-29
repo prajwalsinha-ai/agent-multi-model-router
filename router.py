@@ -705,6 +705,20 @@ def default_config():
         # no firewall fee. Price is per 1M
         # requests.
         "waf_price_per_1m_requests_usd": 0.6,
+        # Every step an agent workflow runs
+        # can bill per state transition, apart
+        # from chat tokens and firewall
+        # inspection: AWS Step Functions
+        # Standard lists $0.025 per 1,000
+        # state transitions ($25.00 per
+        # million) after 4,000 free a month,
+        # retries counting again. Count paid
+        # transitions past the free allowance
+        # only, whole transitions only. Set
+        # to null or 0 if orchestration is
+        # free or self-hosted. Price is per
+        # 1M transitions.
+        "workflow_price_per_1m_transitions_usd": 25.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1425,6 +1439,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "waf_price_per_1m_requests_usd "
+            "must be a non-negative number"
+        )
+    workflow_price = config.get(
+        "workflow_price_per_1m_transitions_usd", 25.0)
+    if workflow_price is not None and (
+        isinstance(workflow_price, bool)
+        or not isinstance(workflow_price, (int, float))
+        or workflow_price < 0
+    ):
+        raise ValueError(
+            "workflow_price_per_1m_transitions_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2743,6 +2768,28 @@ def waf_cost(config, waf_requests):
 CODE_EXECUTION_MINIMUM_MINUTES = 5
 
 
+def workflow_cost(config, workflow_transitions):
+    """Per-million workflow transition fee, in USD.
+
+    Missing price means the usual $25.00
+    per 1M transitions (AWS Step Functions
+    Standard lists $0.025 per 1,000 state
+    transitions after 4,000 free a month,
+    each retry counting again); null means
+    transitions carry no fee. Count paid
+    transitions past the free allowance
+    only, whole transitions only. It bills
+    on the cloud account, so neither the
+    batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "workflow_price_per_1m_transitions_usd", 25.0)
+    if not workflow_transitions or not price:
+        return 0.0
+    return round(workflow_transitions * price / 1000000, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -2982,7 +3029,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           dns_queries=None,
           event_bus_events=None,
           push_notifications=None,
-          waf_requests=None):
+          waf_requests=None,
+          workflow_transitions=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3396,6 +3444,15 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     tokens, unchanged by batch lane,
     service tier and data residency, and
     stacks with the push fee.
+    workflow_transitions adds the
+    per-million workflow transition fee
+    (see workflow_cost): paid state
+    transitions bill flat apart from any
+    WAF requests for the same task, owed
+    with unknown chat tokens, unchanged
+    by batch lane, service tier and data
+    residency, and stacks with the WAF
+    fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3527,7 +3584,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + push_notification_cost(
                      config, push_notifications)
                  + waf_cost(
-                     config, waf_requests), 6)
+                     config, waf_requests)
+                 + workflow_cost(
+                     config, workflow_transitions), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3700,7 +3759,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + push_notification_cost(
                      config, push_notifications)
                  + waf_cost(
-                     config, waf_requests), 6)
+                     config, waf_requests)
+                 + workflow_cost(
+                     config, workflow_transitions), 6)
 
 
 def month_spent(records, now=None):
@@ -3777,7 +3838,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           dns_queries=None,
           event_bus_events=None,
           push_notifications=None,
-          waf_requests=None):
+          waf_requests=None,
+          workflow_transitions=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4306,6 +4368,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     baseline and budget treatment as the
     search fees. The log records
     "waf_requests" and "waf_cost_usd".
+    workflow_transitions: paid workflow
+    state transitions for this task,
+    priced at
+    workflow_price_per_1m_transitions_usd
+    ($25.00 per 1M transitions by
+    default) on top of the token cost,
+    with the same baseline and budget
+    treatment as the search fees. The
+    log records "workflow_transitions"
+    and "workflow_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4780,6 +4852,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "waf_requests must be a "
             "non-negative whole number"
         )
+    if workflow_transitions is not None and (
+        isinstance(workflow_transitions, bool)
+        or not isinstance(workflow_transitions, int)
+        or workflow_transitions < 0
+    ):
+        raise ValueError(
+            "workflow_transitions must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5073,7 +5154,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           dns_queries=dns_queries,
                           event_bus_events=event_bus_events,
                           push_notifications=push_notifications,
-                          waf_requests=waf_requests)
+                          waf_requests=waf_requests,
+                          workflow_transitions=workflow_transitions)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5167,7 +5249,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           dns_queries=dns_queries,
                           event_bus_events=event_bus_events,
                           push_notifications=push_notifications,
-                          waf_requests=waf_requests)
+                          waf_requests=waf_requests,
+                          workflow_transitions=workflow_transitions)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5529,6 +5612,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["waf_cost_usd"] = (
             waf_cost(
                 config, waf_requests))
+    if workflow_transitions is not None:
+        record["workflow_transitions"] = (
+            workflow_transitions)
+        record["workflow_cost_usd"] = (
+            workflow_cost(
+                config, workflow_transitions))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -5616,7 +5705,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           dns_queries=None,
           event_bus_events=None,
           push_notifications=None,
-          waf_requests=None):
+          waf_requests=None,
+          workflow_transitions=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6118,6 +6208,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "waf_requests must be a "
             "non-negative whole number"
         )
+    if workflow_transitions is not None and (
+        isinstance(workflow_transitions, bool)
+        or not isinstance(workflow_transitions, int)
+        or workflow_transitions < 0
+    ):
+        raise ValueError(
+            "workflow_transitions must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -6304,7 +6403,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           dns_queries=dns_queries,
                           event_bus_events=event_bus_events,
                           push_notifications=push_notifications,
-                          waf_requests=waf_requests)
+                          waf_requests=waf_requests,
+                          workflow_transitions=workflow_transitions)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -6815,6 +6915,14 @@ def summarise(records):
             r.get("waf_cost_usd", 0.0)
             for r in records
         ), 4),
+        "workflow_transitions": sum(
+            r.get("workflow_transitions", 0)
+            for r in records
+        ),
+        "workflow_cost_usd": round(sum(
+            r.get("workflow_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -6936,7 +7044,9 @@ def cmd_route(args):
                        push_notifications=(
                            args.push_notifications),
                        waf_requests=(
-                           args.waf_requests))
+                           args.waf_requests),
+                       workflow_transitions=(
+                           args.workflow_transitions))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -7419,6 +7529,14 @@ def cmd_route(args):
             f"(${record['waf_cost_usd']:.4f} "
             "in waf fees)"
         )
+    if record.get("workflow_transitions"):
+        print(
+            "workflow transitions: "
+            f"{record['workflow_transitions']} "
+            "transitions "
+            f"(${record['workflow_cost_usd']:.4f} "
+            "in workflow fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -7475,7 +7593,8 @@ def cmd_route(args):
             or record.get("dns_queries")
             or record.get("event_bus_events")
             or record.get("push_notifications")
-            or record.get("waf_requests")):
+            or record.get("waf_requests")
+            or record.get("workflow_transitions")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -7614,7 +7733,9 @@ def cmd_route_batch(args):
                        push_notifications=(
                            args.push_notifications),
                        waf_requests=(
-                           args.waf_requests))
+                           args.waf_requests),
+                       workflow_transitions=(
+                           args.workflow_transitions))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -8112,6 +8233,14 @@ def cmd_stats(args):
             "requests "
             f"(${summary['waf_cost_usd']:.4f} "
             "in waf fees)"
+        )
+    if summary.get("workflow_transitions"):
+        print(
+            "workflow transitions: "
+            f"{summary['workflow_transitions']} "
+            "transitions "
+            f"(${summary['workflow_cost_usd']:.4f} "
+            "in workflow fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -8867,6 +8996,20 @@ def main(argv=None):
                               "1m_requests_usd, "
                               "$0.60 per 1M by "
                               "default)")
+    p_route.add_argument("--workflow-transitions",
+                         type=int, default=None,
+                         help="Paid workflow "
+                              "state transitions "
+                              "for this task, "
+                              "priced per 1M "
+                              "transitions on "
+                              "top of chat "
+                              "tokens "
+                              "(workflow_price_"
+                              "per_1m_"
+                              "transitions_usd, "
+                              "$25.00 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -9386,6 +9529,16 @@ def main(argv=None):
                               "1M requests on "
                               "top of chat tokens "
                               "($0.60 per 1M by "
+                              "default)")
+    p_batch.add_argument("--workflow-transitions",
+                         type=int, default=None,
+                         help="Paid workflow "
+                              "state transitions "
+                              "per task, priced "
+                              "per 1M transitions "
+                              "on top of chat "
+                              "tokens ($25.00 "
+                              "per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
