@@ -8532,3 +8532,110 @@ def test_cli_waf_requests_batch_and_stats(tmp_path):
     assert summary["waf_requests"] == 10000000
     assert summary["waf_cost_usd"] == 6.0
     assert router.summarise([])["waf_requests"] == 0
+
+
+def test_estimate_cost_workflow_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 40,000 paid
+    # transitions at $25.00 per 1M adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        workflow_transitions=40000) == 1.0015
+    assert router.workflow_cost(config, 40000) == 1.0
+    assert router.workflow_cost(config, 0) == 0.0
+    assert router.workflow_cost(config, None) == 0.0
+    config["workflow_price_per_1m_transitions_usd"] = 50.0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        workflow_transitions=40000) == 2.0015
+    for free in (None, 0):
+        config["workflow_price_per_1m_transitions_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            workflow_transitions=40000) == 0.0015
+    del config["workflow_price_per_1m_transitions_usd"]
+    assert router.workflow_cost(config, 40000) == 1.0
+
+
+def test_workflow_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        workflow_transitions=40000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        workflow_transitions=40000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        workflow_transitions=40000) == 1.00165
+    # Workflow stacks with WAF: 5M inspected requests
+    # at $0.60 per 1M adds another $3.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        waf_requests=5000000,
+        workflow_transitions=40000) == 4.0015
+
+
+def test_route_workflow_transitions_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), workflow_transitions=40000)
+    assert record["workflow_transitions"] == 40000
+    assert record["workflow_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "workflow_transitions" not in plain
+
+
+def test_workflow_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("run the workflow", 0, config,
+                          str(log), workflow_transitions=40000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("run the workflow", 0, config,
+                     str(log), workflow_transitions=40000)
+
+
+def test_workflow_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "40000", True):
+        with pytest.raises(ValueError, match="workflow_transitions"):
+            router.route("fix the typo", 2000, config, str(log),
+                         workflow_transitions=bad)
+        with pytest.raises(ValueError, match="workflow_transitions"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), workflow_transitions=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "25.0", True):
+        config["workflow_price_per_1m_transitions_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="workflow_price_per_1m_transitions"):
+            router.validate_config(config)
+
+
+def test_cli_workflow_transitions_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--workflow-transitions", "40000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "workflow transitions: 40000 transitions " \
+        "($1.0000 in workflow fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("run the workflow\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--workflow-transitions", "40000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "workflow transitions: 80000 transitions " \
+        "($2.0000 in workflow fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["workflow_transitions"] == 80000
+    assert summary["workflow_cost_usd"] == 2.0
+    assert router.summarise([])["workflow_transitions"] == 0
