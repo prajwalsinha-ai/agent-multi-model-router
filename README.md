@@ -1097,6 +1097,21 @@ estimated cost: $3.0015
 
 The rate is `waf_price_per_1m_requests_usd` in `router.json` (0.6 by default; set 5.6 for premium-inspected requests, your provider's per-million rate, or `null`/`0` if there is no firewall fee). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline inspects the same requests, so the saving still measures routing alone, and WAF and push fees stack when a run serves traffic and pings users. The log records `waf_requests` and `waf_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals WAF requests and their fees.
 
+### Workflow transition fees
+
+Every step an agent workflow runs can bill per state transition, apart from the chat tokens and apart from the firewall inspection in front of the run: AWS Step Functions Standard lists $0.025 per 1,000 state transitions ($25.00 per million) after 4,000 free a month, with each retry counting again, so a long orchestrated run pays on steps as well as tokens. Count paid transitions past the free allowance only, whole transitions only, with `--workflow-transitions`:
+
+```bash
+python3 router.py route --task "fix the typo in the README" --tokens 2000 --workflow-transitions 40000
+```
+
+```text
+workflow transitions: 40000 transitions ($1.0000 in workflow fees)
+estimated cost: $1.0015
+```
+
+The rate is `workflow_price_per_1m_transitions_usd` in `router.json` (25.0 by default; set your provider's per-million transition rate, or `null`/`0` if orchestration is free or self-hosted). Like the flat search fees, the batch discount, service-tier multiplier and data-residency uplift change the token part only, it is owed even when the chat token count is unknown, and it counts toward the monthly budget. The always-strong baseline runs the same transitions, so the saving still measures routing alone, and workflow and WAF fees stack when a run is orchestrated and serves traffic. The log records `workflow_transitions` and `workflow_cost_usd`, `route-batch` takes the flag for every task in the file, and `stats` totals workflow transitions and their fees.
+
 ### Code execution fees
 
 Hosted code execution rents a container by time, not tokens: OpenAI lists $0.03 per 20-minute 1 GB session ($0.09 per hour, larger containers cost more) and Anthropic $0.05 per container-hour after a free monthly allowance, both with a 5-minute minimum per session. For a short analysis job the container can cost more than the tokens, so count the minutes a task will run code with `--code-execution-minutes`:
@@ -1280,7 +1295,7 @@ Keep the log in git or back it up, it is your savings record.
 python3 -m pytest test_router.py -v
 ```
 
-487 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, api-gateway-request, message-queue-request, log-ingestion, database-write, database-read, dns-query, event-bus-event, push-notification, waf-request, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
+493 tests: routing decisions, hard-beats-easy, medium keywords and the long-task rule, the medium model tier and its fallback, cost maths, the input/output token split and cached-input, cache-write (including the one-hour lifetime), reasoning-token, audio-token and image-token pricing, batch-API discount, service-tier, web-search, file-search, rerank, embedding, transcription, speech, video, image-generation, OCR, translation, music-generation, dubbing, sound-effect, avatar-video, browser-session, voice-call (including the ten-second minimum), SMS-segment, email-send, WhatsApp-message, OTP-verification, geocoding-request, identity-check, signature-envelope, shipping-label, tax-transaction, address-validation, email-verification, directions-request, places-search, phone-lookup, proxy-traffic, meeting-bot, screenshot-capture, pdf-document, weather-call, fx-call, ip-lookup, news-call, captcha-solve, market-data-call, egress-traffic, serverless-function, object-storage, api-gateway-request, message-queue-request, log-ingestion, database-write, database-read, dns-query, event-bus-event, push-notification, waf-request, workflow-transition, code-execution (including the five-minute minimum) vector-storage fee pricing (including the free allowance) cache-storage rent and per-request fee pricing, the monthly budget cap and its warning, the per-request token cap, context-window and max-output escalation, batch routing from a file, log round-trip, stats and savings, per-model spend breakdown, the fallback chain, JSON output, config validation, and the CLI end to end.
 
 ## Limits
 
