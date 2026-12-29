@@ -732,6 +732,20 @@ def default_config():
         # null or 0 if writes are free or
         # local. Price is per 1M requests.
         "storage_write_price_per_1m_requests_usd": 5.0,
+        # Every object an agent reads from
+        # hosted storage can bill per read
+        # request, apart from chat tokens,
+        # storage writes and the storage
+        # rent: AWS S3 Standard lists
+        # $0.0004 per 1,000 GET and other
+        # read requests ($0.40 per million),
+        # against $0.005 per 1,000 writes,
+        # and DELETE requests are free.
+        # Count read requests only, whole
+        # requests only. Set to null or 0
+        # if reads are free or local. Price
+        # is per 1M requests.
+        "storage_read_price_per_1m_requests_usd": 0.4,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1474,6 +1488,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "storage_write_price_per_1m_requests_usd "
+            "must be a non-negative number"
+        )
+    storage_read_price = config.get(
+        "storage_read_price_per_1m_requests_usd", 0.4)
+    if storage_read_price is not None and (
+        isinstance(storage_read_price, bool)
+        or not isinstance(storage_read_price, (int, float))
+        or storage_read_price < 0
+    ):
+        raise ValueError(
+            "storage_read_price_per_1m_requests_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2835,6 +2860,28 @@ def storage_write_cost(config, storage_write_requests):
     return round(storage_write_requests * price / 1000000, 6)
 
 
+def storage_read_cost(config, storage_read_requests):
+    """Per-million storage read request fee, in USD.
+
+    Missing price means the usual $0.40
+    per 1M requests (AWS S3 Standard lists
+    $0.0004 per 1,000 GET and other read
+    requests, while PUT, COPY, POST and
+    LIST writes list $0.005 per 1,000 and
+    DELETE requests are free); null means
+    read requests carry no fee. Count read
+    requests only, whole requests only.
+    It bills on the cloud account, so
+    neither the batch lane, service tier
+    nor data residency changes it.
+    """
+    price = config.get(
+        "storage_read_price_per_1m_requests_usd", 0.4)
+    if not storage_read_requests or not price:
+        return 0.0
+    return round(storage_read_requests * price / 1000000, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3076,7 +3123,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           push_notifications=None,
           waf_requests=None,
           workflow_transitions=None,
-          storage_write_requests=None):
+          storage_write_requests=None,
+          storage_read_requests=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3508,6 +3556,15 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service
     tier and data residency, and stacks
     with the workflow fee.
+    storage_read_requests adds the
+    per-million storage read request
+    fee (see storage_read_cost): read
+    requests bill flat apart from any
+    storage write requests for the same
+    task, owed with unknown chat tokens,
+    unchanged by batch lane, service
+    tier and data residency, and stacks
+    with the storage write fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3643,7 +3700,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + workflow_cost(
                      config, workflow_transitions)
                  + storage_write_cost(
-                     config, storage_write_requests), 6)
+                     config, storage_write_requests)
+                 + storage_read_cost(
+                     config, storage_read_requests), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3820,7 +3879,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + workflow_cost(
                      config, workflow_transitions)
                  + storage_write_cost(
-                     config, storage_write_requests), 6)
+                     config, storage_write_requests)
+                 + storage_read_cost(
+                     config, storage_read_requests), 6)
 
 
 def month_spent(records, now=None):
@@ -3899,7 +3960,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           push_notifications=None,
           waf_requests=None,
           workflow_transitions=None,
-          storage_write_requests=None):
+          storage_write_requests=None,
+          storage_read_requests=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4448,6 +4510,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     as the search fees. The log records
     "storage_write_requests" and
     "storage_write_cost_usd".
+    storage_read_requests: object
+    storage read requests for this
+    task, priced at
+    storage_read_price_per_1m_requests_usd
+    ($0.40 per 1M requests by default)
+    on top of the token cost, with the
+    same baseline and budget treatment
+    as the search fees. The log records
+    "storage_read_requests" and
+    "storage_read_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -4940,6 +5012,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "storage_write_requests must be a "
             "non-negative whole number"
         )
+    if storage_read_requests is not None and (
+        isinstance(storage_read_requests, bool)
+        or not isinstance(storage_read_requests, int)
+        or storage_read_requests < 0
+    ):
+        raise ValueError(
+            "storage_read_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5235,7 +5316,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           push_notifications=push_notifications,
                           waf_requests=waf_requests,
                           workflow_transitions=workflow_transitions,
-                          storage_write_requests=storage_write_requests)
+                          storage_write_requests=storage_write_requests,
+                          storage_read_requests=storage_read_requests)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5331,7 +5413,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           push_notifications=push_notifications,
                           waf_requests=waf_requests,
                           workflow_transitions=workflow_transitions,
-                          storage_write_requests=storage_write_requests)
+                          storage_write_requests=storage_write_requests,
+                          storage_read_requests=storage_read_requests)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5705,6 +5788,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["storage_write_cost_usd"] = (
             storage_write_cost(
                 config, storage_write_requests))
+    if storage_read_requests is not None:
+        record["storage_read_requests"] = (
+            storage_read_requests)
+        record["storage_read_cost_usd"] = (
+            storage_read_cost(
+                config, storage_read_requests))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -5794,7 +5883,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           push_notifications=None,
           waf_requests=None,
           workflow_transitions=None,
-          storage_write_requests=None):
+          storage_write_requests=None,
+          storage_read_requests=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6314,6 +6404,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "storage_write_requests must be a "
             "non-negative whole number"
         )
+    if storage_read_requests is not None and (
+        isinstance(storage_read_requests, bool)
+        or not isinstance(storage_read_requests, int)
+        or storage_read_requests < 0
+    ):
+        raise ValueError(
+            "storage_read_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -6502,7 +6601,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           push_notifications=push_notifications,
                           waf_requests=waf_requests,
                           workflow_transitions=workflow_transitions,
-                          storage_write_requests=storage_write_requests)
+                          storage_write_requests=storage_write_requests,
+                          storage_read_requests=storage_read_requests)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -7029,6 +7129,14 @@ def summarise(records):
             r.get("storage_write_cost_usd", 0.0)
             for r in records
         ), 4),
+        "storage_read_requests": sum(
+            r.get("storage_read_requests", 0)
+            for r in records
+        ),
+        "storage_read_cost_usd": round(sum(
+            r.get("storage_read_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -7154,7 +7262,9 @@ def cmd_route(args):
                        workflow_transitions=(
                            args.workflow_transitions),
                        storage_write_requests=(
-                           args.storage_write_requests))
+                           args.storage_write_requests),
+                       storage_read_requests=(
+                           args.storage_read_requests))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -7653,6 +7763,14 @@ def cmd_route(args):
             f"(${record['storage_write_cost_usd']:.4f} "
             "in storage write fees)"
         )
+    if record.get("storage_read_requests"):
+        print(
+            "storage read requests: "
+            f"{record['storage_read_requests']} "
+            "requests "
+            f"(${record['storage_read_cost_usd']:.4f} "
+            "in storage read fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -7711,7 +7829,8 @@ def cmd_route(args):
             or record.get("push_notifications")
             or record.get("waf_requests")
             or record.get("workflow_transitions")
-            or record.get("storage_write_requests")):
+            or record.get("storage_write_requests")
+            or record.get("storage_read_requests")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -7854,7 +7973,9 @@ def cmd_route_batch(args):
                        workflow_transitions=(
                            args.workflow_transitions),
                        storage_write_requests=(
-                           args.storage_write_requests))
+                           args.storage_write_requests),
+                       storage_read_requests=(
+                           args.storage_read_requests))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -8368,6 +8489,14 @@ def cmd_stats(args):
             "requests "
             f"(${summary['storage_write_cost_usd']:.4f} "
             "in storage write fees)"
+        )
+    if summary.get("storage_read_requests"):
+        print(
+            "storage read requests: "
+            f"{summary['storage_read_requests']} "
+            "requests "
+            f"(${summary['storage_read_cost_usd']:.4f} "
+            "in storage read fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -9150,6 +9279,19 @@ def main(argv=None):
                               "requests_usd, "
                               "$5.00 per 1M by "
                               "default)")
+    p_route.add_argument("--storage-read-requests",
+                         type=int, default=None,
+                         help="Object storage "
+                              "read requests "
+                              "for this task, "
+                              "priced per 1M "
+                              "requests on top "
+                              "of chat tokens "
+                              "(storage_read_"
+                              "price_per_1m_"
+                              "requests_usd, "
+                              "$0.40 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -9688,6 +9830,16 @@ def main(argv=None):
                               "per 1M requests "
                               "on top of chat "
                               "tokens ($5.00 "
+                              "per 1M by "
+                              "default)")
+    p_batch.add_argument("--storage-read-requests",
+                         type=int, default=None,
+                         help="Object storage "
+                              "read requests "
+                              "per task, priced "
+                              "per 1M requests "
+                              "on top of chat "
+                              "tokens ($0.40 "
                               "per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
