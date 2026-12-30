@@ -776,6 +776,20 @@ def default_config():
         # free or there is no CDN. Price is
         # per 1M requests.
         "cdn_request_price_per_1m_requests_usd": 1.0,
+        # A load balancer bills for every hour
+        # or partial hour it exists, apart from
+        # chat tokens, CDN requests and the
+        # capacity units for its traffic: AWS
+        # lists $0.0225 per Application or
+        # Network Load Balancer hour in
+        # us-east-1 (about $16.43 a month
+        # before any traffic), plus $0.008
+        # per LCU-hour on an ALB. Count whole
+        # billed hours only, rounding partial
+        # hours up. Set to null or 0 if there
+        # is no load balancer. Price is per
+        # hour.
+        "load_balancer_price_per_hour_usd": 0.0225,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1551,6 +1565,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "cdn_request_price_per_1m_requests_usd "
+            "must be a non-negative number"
+        )
+    load_balancer_price = config.get(
+        "load_balancer_price_per_hour_usd", 0.0225)
+    if load_balancer_price is not None and (
+        isinstance(load_balancer_price, bool)
+        or not isinstance(load_balancer_price, (int, float))
+        or load_balancer_price < 0
+    ):
+        raise ValueError(
+            "load_balancer_price_per_hour_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2983,6 +3008,30 @@ def cdn_request_cost(config, cdn_requests):
     return round(cdn_requests * price / 1000000, 6)
 
 
+def load_balancer_cost(config, load_balancer_hours):
+    """Per-hour load balancer fee, in USD.
+
+    Missing price means the usual $0.0225
+    per hour (AWS lists $0.0225 for every
+    hour or partial hour an Application
+    or Network Load Balancer runs in
+    us-east-1, about $16.43 a month
+    before traffic, plus $0.008 per
+    LCU-hour for the traffic itself);
+    null means there is no load balancer
+    fee. Count whole billed hours only,
+    rounding partial hours up. It bills
+    on the cloud account, so neither the
+    batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "load_balancer_price_per_hour_usd", 0.0225)
+    if not load_balancer_hours or not price:
+        return 0.0
+    return round(load_balancer_hours * price, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3227,7 +3276,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           storage_write_requests=None,
           storage_read_requests=None,
           function_requests=None,
-          cdn_requests=None):
+          cdn_requests=None,
+          load_balancer_hours=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3686,6 +3736,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     by batch lane, service tier and data
     residency, and stacks with the
     function request fee.
+    load_balancer_hours adds the per-hour
+    load balancer fee (see
+    load_balancer_cost): the balancer
+    bills for every hour it exists, owed
+    with unknown chat tokens, unchanged
+    by batch lane, service tier and data
+    residency, and stacks with the CDN
+    request fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3827,7 +3885,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + function_request_cost(
                      config, function_requests)
                  + cdn_request_cost(
-                     config, cdn_requests), 6)
+                     config, cdn_requests)
+                 + load_balancer_cost(
+                     config, load_balancer_hours), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -4010,7 +4070,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + function_request_cost(
                      config, function_requests)
                  + cdn_request_cost(
-                     config, cdn_requests), 6)
+                     config, cdn_requests)
+                 + load_balancer_cost(
+                     config, load_balancer_hours), 6)
 
 
 def month_spent(records, now=None):
@@ -4092,7 +4154,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           storage_write_requests=None,
           storage_read_requests=None,
           function_requests=None,
-          cdn_requests=None):
+          cdn_requests=None,
+          load_balancer_hours=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4670,6 +4733,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     as the search fees. The log records
     "cdn_requests" and
     "cdn_request_cost_usd".
+    load_balancer_hours: whole billed
+    load balancer hours for this task,
+    priced at
+    load_balancer_price_per_hour_usd
+    ($0.0225 per hour by default) on top
+    of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "load_balancer_hours" and
+    "load_balancer_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -5189,6 +5262,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "cdn_requests must be a "
             "non-negative whole number"
         )
+    if load_balancer_hours is not None and (
+        isinstance(load_balancer_hours, bool)
+        or not isinstance(load_balancer_hours, int)
+        or load_balancer_hours < 0
+    ):
+        raise ValueError(
+            "load_balancer_hours must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5487,7 +5569,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           storage_write_requests=storage_write_requests,
                           storage_read_requests=storage_read_requests,
                           function_requests=function_requests,
-                          cdn_requests=cdn_requests)
+                          cdn_requests=cdn_requests,
+                          load_balancer_hours=load_balancer_hours)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5586,7 +5669,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           storage_write_requests=storage_write_requests,
                           storage_read_requests=storage_read_requests,
                           function_requests=function_requests,
-                          cdn_requests=cdn_requests)
+                          cdn_requests=cdn_requests,
+                          load_balancer_hours=load_balancer_hours)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5978,6 +6062,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["cdn_request_cost_usd"] = (
             cdn_request_cost(
                 config, cdn_requests))
+    if load_balancer_hours is not None:
+        record["load_balancer_hours"] = (
+            load_balancer_hours)
+        record["load_balancer_cost_usd"] = (
+            load_balancer_cost(
+                config, load_balancer_hours))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -6070,7 +6160,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           storage_write_requests=None,
           storage_read_requests=None,
           function_requests=None,
-          cdn_requests=None):
+          cdn_requests=None,
+          load_balancer_hours=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6617,6 +6708,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "cdn_requests must be a "
             "non-negative whole number"
         )
+    if load_balancer_hours is not None and (
+        isinstance(load_balancer_hours, bool)
+        or not isinstance(load_balancer_hours, int)
+        or load_balancer_hours < 0
+    ):
+        raise ValueError(
+            "load_balancer_hours must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -6808,7 +6908,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           storage_write_requests=storage_write_requests,
                           storage_read_requests=storage_read_requests,
                           function_requests=function_requests,
-                          cdn_requests=cdn_requests)
+                          cdn_requests=cdn_requests,
+                          load_balancer_hours=load_balancer_hours)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -7359,6 +7460,14 @@ def summarise(records):
             r.get("cdn_request_cost_usd", 0.0)
             for r in records
         ), 4),
+        "load_balancer_hours": sum(
+            r.get("load_balancer_hours", 0)
+            for r in records
+        ),
+        "load_balancer_cost_usd": round(sum(
+            r.get("load_balancer_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -7490,7 +7599,9 @@ def cmd_route(args):
                        function_requests=(
                            args.function_requests),
                        cdn_requests=(
-                           args.cdn_requests))
+                           args.cdn_requests),
+                       load_balancer_hours=(
+                           args.load_balancer_hours))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -8013,6 +8124,14 @@ def cmd_route(args):
             f"(${record['cdn_request_cost_usd']:.4f} "
             "in cdn request fees)"
         )
+    if record.get("load_balancer_hours"):
+        print(
+            "load balancer hours: "
+            f"{record['load_balancer_hours']} "
+            "hours "
+            f"(${record['load_balancer_cost_usd']:.4f} "
+            "in load balancer fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -8074,7 +8193,8 @@ def cmd_route(args):
             or record.get("storage_write_requests")
             or record.get("storage_read_requests")
             or record.get("function_requests")
-            or record.get("cdn_requests")):
+            or record.get("cdn_requests")
+            or record.get("load_balancer_hours")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -8223,7 +8343,9 @@ def cmd_route_batch(args):
                        function_requests=(
                            args.function_requests),
                        cdn_requests=(
-                           args.cdn_requests))
+                           args.cdn_requests),
+                       load_balancer_hours=(
+                           args.load_balancer_hours))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -8761,6 +8883,14 @@ def cmd_stats(args):
             "requests "
             f"(${summary['cdn_request_cost_usd']:.4f} "
             "in cdn request fees)"
+        )
+    if summary.get("load_balancer_hours"):
+        print(
+            "load balancer hours: "
+            f"{summary['load_balancer_hours']} "
+            "hours "
+            f"(${summary['load_balancer_cost_usd']:.4f} "
+            "in load balancer fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -9582,6 +9712,18 @@ def main(argv=None):
                               "requests_usd, "
                               "$1.00 per 1M by "
                               "default)")
+    p_route.add_argument("--load-balancer-hours",
+                         type=int, default=None,
+                         help="Whole billed "
+                              "load balancer "
+                              "hours for this "
+                              "task, priced per "
+                              "hour on top of "
+                              "chat tokens "
+                              "(load_balancer_"
+                              "price_per_hour_"
+                              "usd, $0.0225 per "
+                              "hour by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -10151,6 +10293,16 @@ def main(argv=None):
                               "on top of chat "
                               "tokens ($1.00 "
                               "per 1M by "
+                              "default)")
+    p_batch.add_argument("--load-balancer-hours",
+                         type=int, default=None,
+                         help="Whole billed "
+                              "load balancer "
+                              "hours per task, "
+                              "priced per hour "
+                              "on top of chat "
+                              "tokens ($0.0225 "
+                              "per hour by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
