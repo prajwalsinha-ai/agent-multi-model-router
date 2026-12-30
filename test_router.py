@@ -8960,3 +8960,109 @@ def test_cli_function_requests_batch_and_stats(tmp_path):
     assert summary["function_requests"] == 10000000
     assert summary["function_request_cost_usd"] == 2.0
     assert router.summarise([])["function_requests"] == 0
+
+def test_estimate_cost_cdn_request_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 1,000,000 CDN
+    # requests at $1.00 per 1M adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        cdn_requests=1000000) == 1.0015
+    assert router.cdn_request_cost(config, 1000000) == 1.0
+    assert router.cdn_request_cost(config, 0) == 0.0
+    assert router.cdn_request_cost(config, None) == 0.0
+    config["cdn_request_price_per_1m_requests_usd"] = 2.0
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        cdn_requests=1000000) == 2.0015
+    for free in (None, 0):
+        config["cdn_request_price_per_1m_requests_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            cdn_requests=1000000) == 0.0015
+    del config["cdn_request_price_per_1m_requests_usd"]
+    assert router.cdn_request_cost(config, 1000000) == 1.0
+
+
+def test_cdn_request_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        cdn_requests=1000000) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        cdn_requests=1000000) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        cdn_requests=1000000) == 1.00165
+    # CDN requests stack with function requests: 5,000,000
+    # function requests at $0.20 per 1M adds another $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        function_requests=5000000,
+        cdn_requests=1000000) == 2.0015
+
+
+def test_route_cdn_requests_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), cdn_requests=1000000)
+    assert record["cdn_requests"] == 1000000
+    assert record["cdn_request_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "cdn_requests" not in plain
+
+
+def test_cdn_request_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("serve the assets", 0, config,
+                          str(log), cdn_requests=1000000)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.9
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("serve the assets", 0, config,
+                     str(log), cdn_requests=1000000)
+
+
+def test_cdn_request_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "1000000", True):
+        with pytest.raises(ValueError, match="cdn_requests"):
+            router.route("fix the typo", 2000, config, str(log),
+                         cdn_requests=bad)
+        with pytest.raises(ValueError, match="cdn_requests"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), cdn_requests=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "1.0", True):
+        config["cdn_request_price_per_1m_requests_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="cdn_request_price_per_1m_requests"):
+            router.validate_config(config)
+
+
+def test_cli_cdn_requests_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--cdn-requests", "1000000", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "cdn requests: 1000000 requests " \
+        "($1.0000 in cdn request fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("serve the assets\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--cdn-requests", "1000000",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "cdn requests: 2000000 requests " \
+        "($2.0000 in cdn request fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["cdn_requests"] == 2000000
+    assert summary["cdn_request_cost_usd"] == 2.0
+    assert router.summarise([])["cdn_requests"] == 0
