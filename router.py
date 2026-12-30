@@ -802,6 +802,20 @@ def default_config():
         # if there is no NAT gateway. Price is
         # per hour.
         "nat_gateway_price_per_hour_usd": 0.045,
+        # A public IPv4 address bills for
+        # every hour it is held, in use or
+        # idle, apart from chat tokens and
+        # apart from the NAT gateway or load
+        # balancer using it: AWS lists
+        # $0.005 per public IPv4 address
+        # hour (about $3.65 a month per
+        # address), the same in use or idle.
+        # Count whole billed address-hours
+        # only, rounding partial hours up.
+        # Set to null or 0 if there is no
+        # public IPv4 address. Price is per
+        # hour.
+        "public_ipv4_price_per_hour_usd": 0.005,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1599,6 +1613,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "nat_gateway_price_per_hour_usd "
+            "must be a non-negative number"
+        )
+    public_ipv4_price = config.get(
+        "public_ipv4_price_per_hour_usd", 0.005)
+    if public_ipv4_price is not None and (
+        isinstance(public_ipv4_price, bool)
+        or not isinstance(public_ipv4_price, (int, float))
+        or public_ipv4_price < 0
+    ):
+        raise ValueError(
+            "public_ipv4_price_per_hour_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -3078,6 +3103,28 @@ def nat_gateway_cost(config, nat_gateway_hours):
     return round(nat_gateway_hours * price, 6)
 
 
+def public_ipv4_cost(config, public_ipv4_hours):
+    """Per-hour public IPv4 address fee, in USD.
+
+    Missing price means the usual $0.005
+    per hour (AWS lists $0.005 for every
+    hour a public IPv4 address is held,
+    in use or idle, about $3.65 a month
+    per address); null means there is no
+    public IPv4 fee. Count whole billed
+    address-hours only, rounding partial
+    hours up. It bills on the cloud
+    account, so neither the batch lane,
+    service tier nor data residency
+    changes it.
+    """
+    price = config.get(
+        "public_ipv4_price_per_hour_usd", 0.005)
+    if not public_ipv4_hours or not price:
+        return 0.0
+    return round(public_ipv4_hours * price, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3324,7 +3371,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           function_requests=None,
           cdn_requests=None,
           load_balancer_hours=None,
-          nat_gateway_hours=None):
+          nat_gateway_hours=None,
+          public_ipv4_hours=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3799,6 +3847,14 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     batch lane, service tier and data
     residency, and stacks with the load
     balancer fee.
+    public_ipv4_hours adds the per-hour
+    public IPv4 address fee (see
+    public_ipv4_cost): the address bills
+    for every hour it is held, in use or
+    idle, owed with unknown chat tokens,
+    unchanged by batch lane, service
+    tier and data residency, and stacks
+    with the NAT gateway fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3944,7 +4000,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + load_balancer_cost(
                      config, load_balancer_hours)
                  + nat_gateway_cost(
-                     config, nat_gateway_hours), 6)
+                     config, nat_gateway_hours)
+                 + public_ipv4_cost(
+                     config, public_ipv4_hours), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -4131,7 +4189,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + load_balancer_cost(
                      config, load_balancer_hours)
                  + nat_gateway_cost(
-                     config, nat_gateway_hours), 6)
+                     config, nat_gateway_hours)
+                 + public_ipv4_cost(
+                     config, public_ipv4_hours), 6)
 
 
 def month_spent(records, now=None):
@@ -4215,7 +4275,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           function_requests=None,
           cdn_requests=None,
           load_balancer_hours=None,
-          nat_gateway_hours=None):
+          nat_gateway_hours=None,
+          public_ipv4_hours=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4812,6 +4873,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     search fees. The log records
     "nat_gateway_hours" and
     "nat_gateway_cost_usd".
+    public_ipv4_hours: whole billed
+    public IPv4 address-hours for this
+    task, priced at
+    public_ipv4_price_per_hour_usd
+    ($0.005 per hour by default) on top
+    of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "public_ipv4_hours" and
+    "public_ipv4_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -5349,6 +5420,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "nat_gateway_hours must be a "
             "non-negative whole number"
         )
+    if public_ipv4_hours is not None and (
+        isinstance(public_ipv4_hours, bool)
+        or not isinstance(public_ipv4_hours, int)
+        or public_ipv4_hours < 0
+    ):
+        raise ValueError(
+            "public_ipv4_hours must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5649,7 +5729,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           function_requests=function_requests,
                           cdn_requests=cdn_requests,
                           load_balancer_hours=load_balancer_hours,
-                          nat_gateway_hours=nat_gateway_hours)
+                          nat_gateway_hours=nat_gateway_hours,
+                          public_ipv4_hours=public_ipv4_hours)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5750,7 +5831,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           function_requests=function_requests,
                           cdn_requests=cdn_requests,
                           load_balancer_hours=load_balancer_hours,
-                          nat_gateway_hours=nat_gateway_hours)
+                          nat_gateway_hours=nat_gateway_hours,
+                          public_ipv4_hours=public_ipv4_hours)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -6154,6 +6236,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["nat_gateway_cost_usd"] = (
             nat_gateway_cost(
                 config, nat_gateway_hours))
+    if public_ipv4_hours is not None:
+        record["public_ipv4_hours"] = (
+            public_ipv4_hours)
+        record["public_ipv4_cost_usd"] = (
+            public_ipv4_cost(
+                config, public_ipv4_hours))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -6248,7 +6336,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           function_requests=None,
           cdn_requests=None,
           load_balancer_hours=None,
-          nat_gateway_hours=None):
+          nat_gateway_hours=None,
+          public_ipv4_hours=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6813,6 +6902,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "nat_gateway_hours must be a "
             "non-negative whole number"
         )
+    if public_ipv4_hours is not None and (
+        isinstance(public_ipv4_hours, bool)
+        or not isinstance(public_ipv4_hours, int)
+        or public_ipv4_hours < 0
+    ):
+        raise ValueError(
+            "public_ipv4_hours must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -7006,7 +7104,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           function_requests=function_requests,
                           cdn_requests=cdn_requests,
                           load_balancer_hours=load_balancer_hours,
-                          nat_gateway_hours=nat_gateway_hours)
+                          nat_gateway_hours=nat_gateway_hours,
+                          public_ipv4_hours=public_ipv4_hours)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -7573,6 +7672,14 @@ def summarise(records):
             r.get("nat_gateway_cost_usd", 0.0)
             for r in records
         ), 4),
+        "public_ipv4_hours": sum(
+            r.get("public_ipv4_hours", 0)
+            for r in records
+        ),
+        "public_ipv4_cost_usd": round(sum(
+            r.get("public_ipv4_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -7708,7 +7815,9 @@ def cmd_route(args):
                        load_balancer_hours=(
                            args.load_balancer_hours),
                        nat_gateway_hours=(
-                           args.nat_gateway_hours))
+                           args.nat_gateway_hours),
+                       public_ipv4_hours=(
+                           args.public_ipv4_hours))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -8247,6 +8356,14 @@ def cmd_route(args):
             f"(${record['nat_gateway_cost_usd']:.4f} "
             "in NAT gateway fees)"
         )
+    if record.get("public_ipv4_hours"):
+        print(
+            "public IPv4 hours: "
+            f"{record['public_ipv4_hours']} "
+            "hours "
+            f"(${record['public_ipv4_cost_usd']:.4f} "
+            "in public IPv4 fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -8310,7 +8427,8 @@ def cmd_route(args):
             or record.get("function_requests")
             or record.get("cdn_requests")
             or record.get("load_balancer_hours")
-            or record.get("nat_gateway_hours")):
+            or record.get("nat_gateway_hours")
+            or record.get("public_ipv4_hours")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -8463,7 +8581,9 @@ def cmd_route_batch(args):
                        load_balancer_hours=(
                            args.load_balancer_hours),
                        nat_gateway_hours=(
-                           args.nat_gateway_hours))
+                           args.nat_gateway_hours),
+                       public_ipv4_hours=(
+                           args.public_ipv4_hours))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -9017,6 +9137,14 @@ def cmd_stats(args):
             "hours "
             f"(${summary['nat_gateway_cost_usd']:.4f} "
             "in NAT gateway fees)"
+        )
+    if summary.get("public_ipv4_hours"):
+        print(
+            "public IPv4 hours: "
+            f"{summary['public_ipv4_hours']} "
+            "hours "
+            f"(${summary['public_ipv4_cost_usd']:.4f} "
+            "in public IPv4 fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -9862,6 +9990,19 @@ def main(argv=None):
                               "price_per_hour_"
                               "usd, $0.045 per "
                               "hour by default)")
+    p_route.add_argument("--public-ipv4-hours",
+                         type=int, default=None,
+                         help="Whole billed "
+                              "public IPv4 "
+                              "address-hours "
+                              "for this task, "
+                              "priced per hour "
+                              "on top of chat "
+                              "tokens "
+                              "(public_ipv4_"
+                              "price_per_hour_"
+                              "usd, $0.005 per "
+                              "hour by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -10452,6 +10593,16 @@ def main(argv=None):
                               "tokens ($0.045 "
                               "per hour by "
                               "default)")
+    p_batch.add_argument("--public-ipv4-hours",
+                         type=int, default=None,
+                         help="Whole billed "
+                              "public IPv4 "
+                              "address-hours "
+                              "per task, priced "
+                              "per hour on top "
+                              "of chat tokens "
+                              "($0.005 per hour "
+                              "by default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
