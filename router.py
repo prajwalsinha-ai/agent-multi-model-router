@@ -760,6 +760,22 @@ def default_config():
         # invocations are free or self-hosted.
         # Price is per 1M requests.
         "function_request_price_per_1m_requests_usd": 0.2,
+        # Every CDN viewer request can bill per
+        # request, apart from chat tokens, the
+        # function invocations behind it and
+        # the per-GB egress meter: AWS
+        # CloudFront lists $0.0100 per 10,000
+        # HTTPS requests for US viewers
+        # ($1.00 per million; plain HTTP is
+        # $0.0075 per 10,000, Europe HTTPS
+        # $0.0120), after ten million free
+        # requests a month, hit or miss alike.
+        # Count paid requests past the free
+        # allowance only, whole requests only.
+        # Set to null or 0 if requests are
+        # free or there is no CDN. Price is
+        # per 1M requests.
+        "cdn_request_price_per_1m_requests_usd": 1.0,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1524,6 +1540,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "function_request_price_per_1m_requests_usd "
+            "must be a non-negative number"
+        )
+    cdn_request_price = config.get(
+        "cdn_request_price_per_1m_requests_usd", 1.0)
+    if cdn_request_price is not None and (
+        isinstance(cdn_request_price, bool)
+        or not isinstance(cdn_request_price, (int, float))
+        or cdn_request_price < 0
+    ):
+        raise ValueError(
+            "cdn_request_price_per_1m_requests_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -2931,6 +2958,31 @@ def function_request_cost(config, function_requests):
     return round(function_requests * price / 1000000, 6)
 
 
+def cdn_request_cost(config, cdn_requests):
+    """Per-million CDN request fee, in USD.
+
+    Missing price means the usual $1.00
+    per 1M requests (AWS CloudFront lists
+    $0.0100 per 10,000 HTTPS requests for
+    US viewers, $0.0075 for plain HTTP
+    and $0.0120 for HTTPS in Europe,
+    after ten million free requests a
+    month, hit or miss alike, on top of
+    the per-GB data transfer charge);
+    null means requests carry no fee.
+    Count paid requests past the free
+    allowance only, whole requests only.
+    It bills on the cloud account, so
+    neither the batch lane, service tier
+    nor data residency changes it.
+    """
+    price = config.get(
+        "cdn_request_price_per_1m_requests_usd", 1.0)
+    if not cdn_requests or not price:
+        return 0.0
+    return round(cdn_requests * price / 1000000, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3174,7 +3226,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           workflow_transitions=None,
           storage_write_requests=None,
           storage_read_requests=None,
-          function_requests=None):
+          function_requests=None,
+          cdn_requests=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3624,6 +3677,15 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service
     tier and data residency, and stacks
     with the storage read fee.
+    cdn_requests adds the per-million
+    CDN request fee (see
+    cdn_request_cost): viewer requests
+    bill flat apart from any function
+    requests for the same task, owed
+    with unknown chat tokens, unchanged
+    by batch lane, service tier and data
+    residency, and stacks with the
+    function request fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -3763,7 +3825,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + storage_read_cost(
                      config, storage_read_requests)
                  + function_request_cost(
-                     config, function_requests), 6)
+                     config, function_requests)
+                 + cdn_request_cost(
+                     config, cdn_requests), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -3944,7 +4008,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + storage_read_cost(
                      config, storage_read_requests)
                  + function_request_cost(
-                     config, function_requests), 6)
+                     config, function_requests)
+                 + cdn_request_cost(
+                     config, cdn_requests), 6)
 
 
 def month_spent(records, now=None):
@@ -4025,7 +4091,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           workflow_transitions=None,
           storage_write_requests=None,
           storage_read_requests=None,
-          function_requests=None):
+          function_requests=None,
+          cdn_requests=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4594,6 +4661,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     as the search fees. The log records
     "function_requests" and
     "function_request_cost_usd".
+    cdn_requests: CDN viewer requests
+    for this task, priced at
+    cdn_request_price_per_1m_requests_usd
+    ($1.00 per 1M requests by default)
+    on top of the token cost, with the
+    same baseline and budget treatment
+    as the search fees. The log records
+    "cdn_requests" and
+    "cdn_request_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -5104,6 +5180,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "function_requests must be a "
             "non-negative whole number"
         )
+    if cdn_requests is not None and (
+        isinstance(cdn_requests, bool)
+        or not isinstance(cdn_requests, int)
+        or cdn_requests < 0
+    ):
+        raise ValueError(
+            "cdn_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5401,7 +5486,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           workflow_transitions=workflow_transitions,
                           storage_write_requests=storage_write_requests,
                           storage_read_requests=storage_read_requests,
-                          function_requests=function_requests)
+                          function_requests=function_requests,
+                          cdn_requests=cdn_requests)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5499,7 +5585,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           workflow_transitions=workflow_transitions,
                           storage_write_requests=storage_write_requests,
                           storage_read_requests=storage_read_requests,
-                          function_requests=function_requests)
+                          function_requests=function_requests,
+                          cdn_requests=cdn_requests)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -5885,6 +5972,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["function_request_cost_usd"] = (
             function_request_cost(
                 config, function_requests))
+    if cdn_requests is not None:
+        record["cdn_requests"] = (
+            cdn_requests)
+        record["cdn_request_cost_usd"] = (
+            cdn_request_cost(
+                config, cdn_requests))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -5976,7 +6069,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           workflow_transitions=None,
           storage_write_requests=None,
           storage_read_requests=None,
-          function_requests=None):
+          function_requests=None,
+          cdn_requests=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6514,6 +6608,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "function_requests must be a "
             "non-negative whole number"
         )
+    if cdn_requests is not None and (
+        isinstance(cdn_requests, bool)
+        or not isinstance(cdn_requests, int)
+        or cdn_requests < 0
+    ):
+        raise ValueError(
+            "cdn_requests must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -6704,7 +6807,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           workflow_transitions=workflow_transitions,
                           storage_write_requests=storage_write_requests,
                           storage_read_requests=storage_read_requests,
-                          function_requests=function_requests)
+                          function_requests=function_requests,
+                          cdn_requests=cdn_requests)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -7247,6 +7351,14 @@ def summarise(records):
             r.get("function_request_cost_usd", 0.0)
             for r in records
         ), 4),
+        "cdn_requests": sum(
+            r.get("cdn_requests", 0)
+            for r in records
+        ),
+        "cdn_request_cost_usd": round(sum(
+            r.get("cdn_request_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -7376,7 +7488,9 @@ def cmd_route(args):
                        storage_read_requests=(
                            args.storage_read_requests),
                        function_requests=(
-                           args.function_requests))
+                           args.function_requests),
+                       cdn_requests=(
+                           args.cdn_requests))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -7891,6 +8005,14 @@ def cmd_route(args):
             f"(${record['function_request_cost_usd']:.4f} "
             "in function request fees)"
         )
+    if record.get("cdn_requests"):
+        print(
+            "cdn requests: "
+            f"{record['cdn_requests']} "
+            "requests "
+            f"(${record['cdn_request_cost_usd']:.4f} "
+            "in cdn request fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -7951,7 +8073,8 @@ def cmd_route(args):
             or record.get("workflow_transitions")
             or record.get("storage_write_requests")
             or record.get("storage_read_requests")
-            or record.get("function_requests")):
+            or record.get("function_requests")
+            or record.get("cdn_requests")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -8098,7 +8221,9 @@ def cmd_route_batch(args):
                        storage_read_requests=(
                            args.storage_read_requests),
                        function_requests=(
-                           args.function_requests))
+                           args.function_requests),
+                       cdn_requests=(
+                           args.cdn_requests))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -8628,6 +8753,14 @@ def cmd_stats(args):
             "requests "
             f"(${summary['function_request_cost_usd']:.4f} "
             "in function request fees)"
+        )
+    if summary.get("cdn_requests"):
+        print(
+            "cdn requests: "
+            f"{summary['cdn_requests']} "
+            "requests "
+            f"(${summary['cdn_request_cost_usd']:.4f} "
+            "in cdn request fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -9436,6 +9569,19 @@ def main(argv=None):
                               "requests_usd, "
                               "$0.20 per 1M by "
                               "default)")
+    p_route.add_argument("--cdn-requests",
+                         type=int, default=None,
+                         help="CDN viewer "
+                              "requests "
+                              "for this task, "
+                              "priced per 1M "
+                              "requests on top "
+                              "of chat tokens "
+                              "(cdn_request_"
+                              "price_per_1m_"
+                              "requests_usd, "
+                              "$1.00 per 1M by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -9994,6 +10140,16 @@ def main(argv=None):
                               "per 1M requests "
                               "on top of chat "
                               "tokens ($0.20 "
+                              "per 1M by "
+                              "default)")
+    p_batch.add_argument("--cdn-requests",
+                         type=int, default=None,
+                         help="CDN viewer "
+                              "requests "
+                              "per task, priced "
+                              "per 1M requests "
+                              "on top of chat "
+                              "tokens ($1.00 "
                               "per 1M by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
