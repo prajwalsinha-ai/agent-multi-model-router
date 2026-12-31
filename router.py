@@ -846,6 +846,24 @@ def default_config():
         # interface endpoint. Price is per
         # hour.
         "vpc_endpoint_price_per_hour_usd": 0.01,
+        # A transit gateway attachment (AWS
+        # Transit Gateway) bills for every
+        # hour each VPC, VPN, Direct Connect
+        # or peering attachment exists,
+        # traffic or not, apart from chat
+        # tokens and the endpoint or VPN
+        # beside it: AWS lists $0.05 per
+        # attachment-hour (about $36.50 a
+        # month per attachment, partial
+        # hours billed as full), plus a
+        # per-GB data processing fee priced
+        # through egress. Count whole billed
+        # attachment-hours only, rounding
+        # partial hours up and counting each
+        # attachment separately. Set to null
+        # or 0 if there is no transit gateway
+        # attachment. Price is per hour.
+        "transit_gateway_attachment_price_per_hour_usd": 0.05,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1676,6 +1694,19 @@ def validate_config(config):
     ):
         raise ValueError(
             "vpc_endpoint_price_per_hour_usd "
+            "must be a non-negative number"
+        )
+    transit_gateway_attachment_price = config.get(
+        "transit_gateway_attachment_price_per_hour_usd",
+        0.05)
+    if transit_gateway_attachment_price is not None and (
+        isinstance(transit_gateway_attachment_price, bool)
+        or not isinstance(
+            transit_gateway_attachment_price, (int, float))
+        or transit_gateway_attachment_price < 0
+    ):
+        raise ValueError(
+            "transit_gateway_attachment_price_per_hour_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -3226,6 +3257,35 @@ def vpc_endpoint_cost(config, vpc_endpoint_hours):
     return round(vpc_endpoint_hours * price, 6)
 
 
+def transit_gateway_attachment_cost(
+        config, transit_gateway_attachment_hours):
+    """Per-hour transit gateway attachment fee, in USD.
+
+    Missing price means the usual $0.05
+    per hour (AWS Transit Gateway lists
+    $0.05 for every hour each VPC, VPN,
+    Direct Connect or peering attachment
+    exists, traffic or not, about $36.50
+    a month per attachment, partial
+    hours billed as full); null means
+    there is no transit gateway
+    attachment fee. Count whole billed
+    attachment-hours only, rounding
+    partial hours up and counting each
+    attachment separately. It bills on
+    the cloud account, so neither the
+    batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "transit_gateway_attachment_price_per_hour_usd",
+        0.05)
+    if not transit_gateway_attachment_hours or not price:
+        return 0.0
+    return round(
+        transit_gateway_attachment_hours * price, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3475,7 +3535,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           nat_gateway_hours=None,
           public_ipv4_hours=None,
           vpn_connection_hours=None,
-          vpc_endpoint_hours=None):
+          vpc_endpoint_hours=None,
+          transit_gateway_attachment_hours=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3977,6 +4038,16 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     batch lane, service tier and data
     residency, and stacks with the VPN
     connection fee.
+    transit_gateway_attachment_hours
+    adds the per-hour transit gateway
+    attachment fee (see
+    transit_gateway_attachment_cost):
+    each attachment bills for every hour
+    it exists, traffic or not, owed with
+    unknown chat tokens, unchanged by
+    batch lane, service tier and data
+    residency, and stacks with the VPC
+    endpoint fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -4128,7 +4199,10 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + vpn_connection_cost(
                      config, vpn_connection_hours)
                  + vpc_endpoint_cost(
-                     config, vpc_endpoint_hours), 6)
+                     config, vpc_endpoint_hours)
+                 + transit_gateway_attachment_cost(
+                     config,
+                     transit_gateway_attachment_hours), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -4321,7 +4395,10 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + vpn_connection_cost(
                      config, vpn_connection_hours)
                  + vpc_endpoint_cost(
-                     config, vpc_endpoint_hours), 6)
+                     config, vpc_endpoint_hours)
+                 + transit_gateway_attachment_cost(
+                     config,
+                     transit_gateway_attachment_hours), 6)
 
 
 def month_spent(records, now=None):
@@ -4408,7 +4485,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           nat_gateway_hours=None,
           public_ipv4_hours=None,
           vpn_connection_hours=None,
-          vpc_endpoint_hours=None):
+          vpc_endpoint_hours=None,
+          transit_gateway_attachment_hours=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -5035,6 +5113,18 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     search fees. The log records
     "vpc_endpoint_hours" and
     "vpc_endpoint_cost_usd".
+    transit_gateway_attachment_hours:
+    whole billed transit gateway
+    attachment-hours for this task,
+    priced at
+    transit_gateway_attachment_price_per_hour_usd
+    ($0.05 per hour by default) on top
+    of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "transit_gateway_attachment_hours"
+    and
+    "transit_gateway_attachment_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -5599,6 +5689,17 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "vpc_endpoint_hours must be a "
             "non-negative whole number"
         )
+    if transit_gateway_attachment_hours is not None and (
+        isinstance(
+            transit_gateway_attachment_hours, bool)
+        or not isinstance(
+            transit_gateway_attachment_hours, int)
+        or transit_gateway_attachment_hours < 0
+    ):
+        raise ValueError(
+            "transit_gateway_attachment_hours "
+            "must be a non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5902,7 +6003,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           nat_gateway_hours=nat_gateway_hours,
                           public_ipv4_hours=public_ipv4_hours,
                           vpn_connection_hours=vpn_connection_hours,
-                          vpc_endpoint_hours=vpc_endpoint_hours)
+                          vpc_endpoint_hours=vpc_endpoint_hours,
+                          transit_gateway_attachment_hours=(
+                              transit_gateway_attachment_hours))
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -6006,7 +6109,9 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           nat_gateway_hours=nat_gateway_hours,
                           public_ipv4_hours=public_ipv4_hours,
                           vpn_connection_hours=vpn_connection_hours,
-                          vpc_endpoint_hours=vpc_endpoint_hours)
+                          vpc_endpoint_hours=vpc_endpoint_hours,
+                          transit_gateway_attachment_hours=(
+                              transit_gateway_attachment_hours))
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -6428,6 +6533,13 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["vpc_endpoint_cost_usd"] = (
             vpc_endpoint_cost(
                 config, vpc_endpoint_hours))
+    if transit_gateway_attachment_hours is not None:
+        record["transit_gateway_attachment_hours"] = (
+            transit_gateway_attachment_hours)
+        record["transit_gateway_attachment_cost_usd"] = (
+            transit_gateway_attachment_cost(
+                config,
+                transit_gateway_attachment_hours))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -6525,7 +6637,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           nat_gateway_hours=None,
           public_ipv4_hours=None,
           vpn_connection_hours=None,
-          vpc_endpoint_hours=None):
+          vpc_endpoint_hours=None,
+          transit_gateway_attachment_hours=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -7117,6 +7230,17 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "vpc_endpoint_hours must be a "
             "non-negative whole number"
         )
+    if transit_gateway_attachment_hours is not None and (
+        isinstance(
+            transit_gateway_attachment_hours, bool)
+        or not isinstance(
+            transit_gateway_attachment_hours, int)
+        or transit_gateway_attachment_hours < 0
+    ):
+        raise ValueError(
+            "transit_gateway_attachment_hours "
+            "must be a non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -7313,7 +7437,9 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           nat_gateway_hours=nat_gateway_hours,
                           public_ipv4_hours=public_ipv4_hours,
                           vpn_connection_hours=vpn_connection_hours,
-                          vpc_endpoint_hours=vpc_endpoint_hours)
+                          vpc_endpoint_hours=vpc_endpoint_hours,
+                          transit_gateway_attachment_hours=(
+                              transit_gateway_attachment_hours))
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -7904,6 +8030,18 @@ def summarise(records):
             r.get("vpc_endpoint_cost_usd", 0.0)
             for r in records
         ), 4),
+        "transit_gateway_attachment_hours": sum(
+            r.get(
+                "transit_gateway_attachment_hours", 0)
+            for r in records
+        ),
+        "transit_gateway_attachment_cost_usd": round(
+            sum(
+                r.get(
+                    "transit_gateway_attachment_cost_usd",
+                    0.0)
+                for r in records
+            ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -8045,7 +8183,9 @@ def cmd_route(args):
                        vpn_connection_hours=(
                            args.vpn_connection_hours),
                        vpc_endpoint_hours=(
-                           args.vpc_endpoint_hours))
+                           args.vpc_endpoint_hours),
+                       transit_gateway_attachment_hours=(
+                           args.transit_gateway_attachment_hours))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -8608,6 +8748,15 @@ def cmd_route(args):
             f"(${record['vpc_endpoint_cost_usd']:.4f} "
             "in VPC endpoint fees)"
         )
+    if record.get("transit_gateway_attachment_hours"):
+        print(
+            "transit gateway attachment hours: "
+            f"{record['transit_gateway_attachment_hours']} "
+            "hours "
+            "($"
+            f"{record['transit_gateway_attachment_cost_usd']:.4f} "
+            "in transit gateway attachment fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -8674,7 +8823,9 @@ def cmd_route(args):
             or record.get("nat_gateway_hours")
             or record.get("public_ipv4_hours")
             or record.get("vpn_connection_hours")
-            or record.get("vpc_endpoint_hours")):
+            or record.get("vpc_endpoint_hours")
+            or record.get(
+                "transit_gateway_attachment_hours")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -8833,7 +8984,9 @@ def cmd_route_batch(args):
                        vpn_connection_hours=(
                            args.vpn_connection_hours),
                        vpc_endpoint_hours=(
-                           args.vpc_endpoint_hours))
+                           args.vpc_endpoint_hours),
+                       transit_gateway_attachment_hours=(
+                           args.transit_gateway_attachment_hours))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -9411,6 +9564,15 @@ def cmd_stats(args):
             "hours "
             f"(${summary['vpc_endpoint_cost_usd']:.4f} "
             "in VPC endpoint fees)"
+        )
+    if summary.get("transit_gateway_attachment_hours"):
+        print(
+            "transit gateway attachment hours: "
+            f"{summary['transit_gateway_attachment_hours']} "
+            "hours "
+            "($"
+            f"{summary['transit_gateway_attachment_cost_usd']:.4f} "
+            "in transit gateway attachment fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -10294,6 +10456,16 @@ def main(argv=None):
                               "price_per_hour_"
                               "usd, $0.01 per "
                               "hour by default)")
+    p_route.add_argument(
+        "--transit-gateway-attachment-hours",
+        type=int, default=None,
+        help="Whole billed transit gateway "
+             "attachment-hours for this task, "
+             "priced per hour on top of chat "
+             "tokens "
+             "(transit_gateway_attachment_"
+             "price_per_hour_usd, $0.05 per "
+             "hour by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -10914,6 +11086,14 @@ def main(argv=None):
                               "of chat tokens "
                               "($0.01 per hour "
                               "by default)")
+    p_batch.add_argument(
+        "--transit-gateway-attachment-hours",
+        type=int, default=None,
+        help="Whole billed transit gateway "
+             "attachment-hours per task, "
+             "priced per hour on top of chat "
+             "tokens ($0.05 per hour by "
+             "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
