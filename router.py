@@ -816,6 +816,20 @@ def default_config():
         # public IPv4 address. Price is per
         # hour.
         "public_ipv4_price_per_hour_usd": 0.005,
+        # A site-to-site VPN connection bills
+        # for every hour it is up, traffic or
+        # not, apart from chat tokens and the
+        # public IPv4 addresses on its
+        # tunnels: AWS lists $0.05 per VPN
+        # connection hour (about $36.50 a
+        # month, partial hours billed as
+        # full). Count whole billed
+        # connection-hours only, rounding
+        # partial hours up. Set to null or 0
+        # if there is no VPN connection, or
+        # 0.6 for a 5 Gbps connection. Price
+        # is per hour.
+        "vpn_connection_price_per_hour_usd": 0.05,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1624,6 +1638,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "public_ipv4_price_per_hour_usd "
+            "must be a non-negative number"
+        )
+    vpn_connection_price = config.get(
+        "vpn_connection_price_per_hour_usd", 0.05)
+    if vpn_connection_price is not None and (
+        isinstance(vpn_connection_price, bool)
+        or not isinstance(vpn_connection_price, (int, float))
+        or vpn_connection_price < 0
+    ):
+        raise ValueError(
+            "vpn_connection_price_per_hour_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -3125,6 +3150,30 @@ def public_ipv4_cost(config, public_ipv4_hours):
     return round(public_ipv4_hours * price, 6)
 
 
+def vpn_connection_cost(config, vpn_connection_hours):
+    """Per-hour VPN connection fee, in USD.
+
+    Missing price means the usual $0.05
+    per hour (AWS lists $0.05 for every
+    hour a site-to-site VPN connection
+    is up, traffic or not, about $36.50
+    a month, partial hours billed as
+    full, plus the public IPv4 addresses
+    on its tunnels); null means there is
+    no VPN connection fee. Count whole
+    billed connection-hours only,
+    rounding partial hours up. It bills
+    on the cloud account, so neither the
+    batch lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "vpn_connection_price_per_hour_usd", 0.05)
+    if not vpn_connection_hours or not price:
+        return 0.0
+    return round(vpn_connection_hours * price, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3372,7 +3421,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           cdn_requests=None,
           load_balancer_hours=None,
           nat_gateway_hours=None,
-          public_ipv4_hours=None):
+          public_ipv4_hours=None,
+          vpn_connection_hours=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -3855,6 +3905,15 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     unchanged by batch lane, service
     tier and data residency, and stacks
     with the NAT gateway fee.
+    vpn_connection_hours adds the per-hour
+    VPN connection fee (see
+    vpn_connection_cost): the connection
+    bills for every hour it is up,
+    traffic or not, owed with unknown
+    chat tokens, unchanged by batch
+    lane, service tier and data
+    residency, and stacks with the
+    public IPv4 fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -4002,7 +4061,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + nat_gateway_cost(
                      config, nat_gateway_hours)
                  + public_ipv4_cost(
-                     config, public_ipv4_hours), 6)
+                     config, public_ipv4_hours)
+                 + vpn_connection_cost(
+                     config, vpn_connection_hours), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -4191,7 +4252,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + nat_gateway_cost(
                      config, nat_gateway_hours)
                  + public_ipv4_cost(
-                     config, public_ipv4_hours), 6)
+                     config, public_ipv4_hours)
+                 + vpn_connection_cost(
+                     config, vpn_connection_hours), 6)
 
 
 def month_spent(records, now=None):
@@ -4276,7 +4339,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           cdn_requests=None,
           load_balancer_hours=None,
           nat_gateway_hours=None,
-          public_ipv4_hours=None):
+          public_ipv4_hours=None,
+          vpn_connection_hours=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -4883,6 +4947,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     search fees. The log records
     "public_ipv4_hours" and
     "public_ipv4_cost_usd".
+    vpn_connection_hours: whole billed
+    VPN connection-hours for this task,
+    priced at
+    vpn_connection_price_per_hour_usd
+    ($0.05 per hour by default) on top
+    of the token cost, with the same
+    baseline and budget treatment as the
+    search fees. The log records
+    "vpn_connection_hours" and
+    "vpn_connection_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -5429,6 +5503,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "public_ipv4_hours must be a "
             "non-negative whole number"
         )
+    if vpn_connection_hours is not None and (
+        isinstance(vpn_connection_hours, bool)
+        or not isinstance(vpn_connection_hours, int)
+        or vpn_connection_hours < 0
+    ):
+        raise ValueError(
+            "vpn_connection_hours must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -5730,7 +5813,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           cdn_requests=cdn_requests,
                           load_balancer_hours=load_balancer_hours,
                           nat_gateway_hours=nat_gateway_hours,
-                          public_ipv4_hours=public_ipv4_hours)
+                          public_ipv4_hours=public_ipv4_hours,
+                          vpn_connection_hours=vpn_connection_hours)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -5832,7 +5916,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           cdn_requests=cdn_requests,
                           load_balancer_hours=load_balancer_hours,
                           nat_gateway_hours=nat_gateway_hours,
-                          public_ipv4_hours=public_ipv4_hours)
+                          public_ipv4_hours=public_ipv4_hours,
+                          vpn_connection_hours=vpn_connection_hours)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -6242,6 +6327,12 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["public_ipv4_cost_usd"] = (
             public_ipv4_cost(
                 config, public_ipv4_hours))
+    if vpn_connection_hours is not None:
+        record["vpn_connection_hours"] = (
+            vpn_connection_hours)
+        record["vpn_connection_cost_usd"] = (
+            vpn_connection_cost(
+                config, vpn_connection_hours))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -6337,7 +6428,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           cdn_requests=None,
           load_balancer_hours=None,
           nat_gateway_hours=None,
-          public_ipv4_hours=None):
+          public_ipv4_hours=None,
+          vpn_connection_hours=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -6911,6 +7003,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "public_ipv4_hours must be a "
             "non-negative whole number"
         )
+    if vpn_connection_hours is not None and (
+        isinstance(vpn_connection_hours, bool)
+        or not isinstance(vpn_connection_hours, int)
+        or vpn_connection_hours < 0
+    ):
+        raise ValueError(
+            "vpn_connection_hours must be a "
+            "non-negative whole number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -7105,7 +7206,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           cdn_requests=cdn_requests,
                           load_balancer_hours=load_balancer_hours,
                           nat_gateway_hours=nat_gateway_hours,
-                          public_ipv4_hours=public_ipv4_hours)
+                          public_ipv4_hours=public_ipv4_hours,
+                          vpn_connection_hours=vpn_connection_hours)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -7680,6 +7782,14 @@ def summarise(records):
             r.get("public_ipv4_cost_usd", 0.0)
             for r in records
         ), 4),
+        "vpn_connection_hours": sum(
+            r.get("vpn_connection_hours", 0)
+            for r in records
+        ),
+        "vpn_connection_cost_usd": round(sum(
+            r.get("vpn_connection_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -7817,7 +7927,9 @@ def cmd_route(args):
                        nat_gateway_hours=(
                            args.nat_gateway_hours),
                        public_ipv4_hours=(
-                           args.public_ipv4_hours))
+                           args.public_ipv4_hours),
+                       vpn_connection_hours=(
+                           args.vpn_connection_hours))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -8364,6 +8476,14 @@ def cmd_route(args):
             f"(${record['public_ipv4_cost_usd']:.4f} "
             "in public IPv4 fees)"
         )
+    if record.get("vpn_connection_hours"):
+        print(
+            "VPN connection hours: "
+            f"{record['vpn_connection_hours']} "
+            "hours "
+            f"(${record['vpn_connection_cost_usd']:.4f} "
+            "in VPN connection fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -8428,7 +8548,8 @@ def cmd_route(args):
             or record.get("cdn_requests")
             or record.get("load_balancer_hours")
             or record.get("nat_gateway_hours")
-            or record.get("public_ipv4_hours")):
+            or record.get("public_ipv4_hours")
+            or record.get("vpn_connection_hours")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -8583,7 +8704,9 @@ def cmd_route_batch(args):
                        nat_gateway_hours=(
                            args.nat_gateway_hours),
                        public_ipv4_hours=(
-                           args.public_ipv4_hours))
+                           args.public_ipv4_hours),
+                       vpn_connection_hours=(
+                           args.vpn_connection_hours))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -9145,6 +9268,14 @@ def cmd_stats(args):
             "hours "
             f"(${summary['public_ipv4_cost_usd']:.4f} "
             "in public IPv4 fees)"
+        )
+    if summary.get("vpn_connection_hours"):
+        print(
+            "VPN connection hours: "
+            f"{summary['vpn_connection_hours']} "
+            "hours "
+            f"(${summary['vpn_connection_cost_usd']:.4f} "
+            "in VPN connection fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -10003,6 +10134,18 @@ def main(argv=None):
                               "price_per_hour_"
                               "usd, $0.005 per "
                               "hour by default)")
+    p_route.add_argument("--vpn-connection-hours",
+                         type=int, default=None,
+                         help="Whole billed "
+                              "VPN connection-"
+                              "hours for this "
+                              "task, priced per "
+                              "hour on top of "
+                              "chat tokens "
+                              "(vpn_connection_"
+                              "price_per_hour_"
+                              "usd, $0.05 per "
+                              "hour by default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -10603,6 +10746,16 @@ def main(argv=None):
                               "of chat tokens "
                               "($0.005 per hour "
                               "by default)")
+    p_batch.add_argument("--vpn-connection-hours",
+                         type=int, default=None,
+                         help="Whole billed "
+                              "VPN connection-"
+                              "hours per task, "
+                              "priced per hour "
+                              "on top of chat "
+                              "tokens ($0.05 "
+                              "per hour by "
+                              "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
                               "pinned to one geography at "
