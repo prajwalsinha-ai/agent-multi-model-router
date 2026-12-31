@@ -9387,3 +9387,110 @@ def test_cli_public_ipv4_hours_batch_and_stats(tmp_path):
     assert summary["public_ipv4_hours"] == 360
     assert summary["public_ipv4_cost_usd"] == 1.8
     assert router.summarise([])["public_ipv4_hours"] == 0
+
+
+def test_estimate_cost_vpn_connection_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 18 VPN connection
+    # hours at $0.05 per hour adds $0.90.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        vpn_connection_hours=18) == 0.9015
+    assert router.vpn_connection_cost(config, 18) == 0.9
+    assert router.vpn_connection_cost(config, 0) == 0.0
+    assert router.vpn_connection_cost(config, None) == 0.0
+    config["vpn_connection_price_per_hour_usd"] = 0.1
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        vpn_connection_hours=18) == 1.8015
+    for free in (None, 0):
+        config["vpn_connection_price_per_hour_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            vpn_connection_hours=18) == 0.0015
+    del config["vpn_connection_price_per_hour_usd"]
+    assert router.vpn_connection_cost(config, 18) == 0.9
+
+
+def test_vpn_connection_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        vpn_connection_hours=18) == 0.90075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        vpn_connection_hours=18) == 0.903
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        vpn_connection_hours=18) == 0.90165
+    # VPN connection hours stack with public IPv4 hours:
+    # 180 public IPv4 hours at $0.005 adds $0.90.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        public_ipv4_hours=180,
+        vpn_connection_hours=18) == 1.8015
+
+
+def test_route_vpn_connection_hours_logs_and_baseline(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("fix the typo in the README", 2000, config,
+                          str(log), vpn_connection_hours=18)
+    assert record["vpn_connection_hours"] == 18
+    assert record["vpn_connection_cost_usd"] == 0.9
+    assert record["estimated_cost_usd"] == 0.9015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "vpn_connection_hours" not in plain
+
+
+def test_vpn_connection_fee_with_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route("call the model API", 0, config,
+                          str(log), vpn_connection_hours=18)
+    assert record["estimated_cost_usd"] == 0.9
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.8
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route("call the model API", 0, config,
+                     str(log), vpn_connection_hours=18)
+
+
+def test_vpn_connection_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, 1.5, "18", True):
+        with pytest.raises(ValueError, match="vpn_connection_hours"):
+            router.route("fix the typo", 2000, config, str(log),
+                         vpn_connection_hours=bad)
+        with pytest.raises(ValueError, match="vpn_connection_hours"):
+            router.route_batch(["fix the typo"], 2000, config,
+                               str(log), vpn_connection_hours=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.05", True):
+        config["vpn_connection_price_per_hour_usd"] = bad_price
+        with pytest.raises(
+                ValueError,
+                match="vpn_connection_price_per_hour"):
+            router.validate_config(config)
+
+
+def test_cli_vpn_connection_hours_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--vpn-connection-hours", "18", "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "VPN connection hours: 18 hours " \
+        "($0.9000 in VPN connection fees)" in out.stdout
+    assert "estimated cost: $0.9015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("call the model API\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000", "--vpn-connection-hours", "18",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "VPN connection hours: 36 hours " \
+        "($1.8000 in VPN connection fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["vpn_connection_hours"] == 36
+    assert summary["vpn_connection_cost_usd"] == 1.8
+    assert router.summarise([])["vpn_connection_hours"] == 0
