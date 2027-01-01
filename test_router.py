@@ -9851,3 +9851,119 @@ def test_cli_eks_cluster_batch_and_stats(tmp_path):
     assert summary["eks_cluster_hours"] == 18
     assert summary["eks_cluster_cost_usd"] == 1.8
     assert router.summarise([])["eks_cluster_hours"] == 0
+
+
+def test_estimate_cost_secret_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 2.25
+    # secret-months at $0.40 per month adds $0.90.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        secret_months=2.25) == 0.9015
+    assert router.secret_cost(config, 2.25) == 0.9
+    assert router.secret_cost(config, 0) == 0.0
+    assert router.secret_cost(config, None) == 0.0
+    config["secret_price_per_month_usd"] = 0.8
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        secret_months=2.25) == 1.8015
+    for free in (None, 0):
+        config["secret_price_per_month_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            secret_months=2.25) == 0.0015
+    del config["secret_price_per_month_usd"]
+    assert router.secret_cost(config, 2.25) == 0.9
+
+
+def test_secret_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        secret_months=2.25) == 0.90075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        secret_months=2.25) == 0.903
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        secret_months=2.25) == 0.90165
+    # Stored secrets stack with EKS cluster
+    # hours: 9 at $0.10 adds $0.90.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        eks_cluster_hours=9,
+        secret_months=2.25) == 1.8015
+
+
+def test_route_secret_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 2000, config,
+        str(log), secret_months=2.25)
+    assert record["secret_months"] == 2.25
+    assert record["secret_cost_usd"] == 0.9
+    assert record["estimated_cost_usd"] == 0.9015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "secret_months" not in plain
+
+
+def test_secret_fee_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "call the model API", 0, config,
+        str(log), secret_months=2.25)
+    assert record["estimated_cost_usd"] == 0.9
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.8
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route(
+            "call the model API", 0, config,
+            str(log), secret_months=2.25)
+
+
+def test_secret_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "2.25", True):
+        with pytest.raises(
+                ValueError, match="secret_months"):
+            router.route(
+                "fix the typo", 2000, config, str(log),
+                secret_months=bad)
+        with pytest.raises(
+                ValueError, match="secret_months"):
+            router.route_batch(
+                ["fix the typo"], 2000, config,
+                str(log), secret_months=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.4", True):
+        config["secret_price_per_month_usd"] = bad_price
+        with pytest.raises(
+                ValueError, match="secret_price"):
+            router.validate_config(config)
+
+
+def test_cli_secret_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--secret-months", "2.25",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "Stored secrets: 2.25 secret-months " \
+        "($0.9000 in stored secret fees)" in out.stdout
+    assert "estimated cost: $0.9015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("call the model API\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--secret-months", "2.25",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "Stored secrets: 4.5 secret-months " \
+        "($1.8000 in stored secret fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["secret_months"] == 4.5
+    assert summary["secret_cost_usd"] == 1.8
+    assert router.summarise([])["secret_months"] == 0
