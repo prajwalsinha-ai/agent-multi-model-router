@@ -969,6 +969,22 @@ def default_config():
         # no shared file storage. Price
         # is per GB-month.
         "file_storage_price_per_gb_month_usd": 0.30,
+        # Container registry storage (AWS
+        # ECR) bills for the image layers
+        # stored, apart from chat tokens
+        # and the file storage beside it:
+        # AWS lists $0.10 per GB-month for
+        # Standard storage ($0.04 for
+        # Archive, with a 90-day minimum
+        # and $0.03 per GB to retrieve).
+        # Count billed GB-months of stored
+        # image layers, prorating part
+        # months and counting only paid
+        # GB-months past any free
+        # allowance. Set to null or 0 if
+        # there is no registry storage.
+        # Price is per GB-month.
+        "registry_storage_price_per_gb_month_usd": 0.10,
         # Hosted code execution rents a container by time, not
         # tokens: OpenAI lists $0.03 per 20-minute 1 GB session
         # ($0.09/hour, larger containers cost more) and Anthropic
@@ -1889,6 +1905,17 @@ def validate_config(config):
     ):
         raise ValueError(
             "file_storage_price_per_gb_month_usd "
+            "must be a non-negative number"
+        )
+    registry_storage_price = config.get(
+        "registry_storage_price_per_gb_month_usd", 0.10)
+    if registry_storage_price is not None and (
+        isinstance(registry_storage_price, bool)
+        or not isinstance(registry_storage_price, (int, float))
+        or registry_storage_price < 0
+    ):
+        raise ValueError(
+            "registry_storage_price_per_gb_month_usd "
             "must be a non-negative number"
         )
     code_price = config.get("code_execution_price_per_hour_usd", 0.09)
@@ -3639,6 +3666,31 @@ def file_storage_cost(config, file_storage_gb_months):
     return round(file_storage_gb_months * price, 6)
 
 
+def registry_storage_cost(config, registry_storage_gb_months):
+    """Per-GB-month container registry storage fee, in USD.
+
+    Missing price means the usual $0.10
+    per GB-month (AWS ECR lists $0.10
+    per GB-month for Standard storage,
+    $0.04 for Archive with a 90-day
+    minimum and $0.03 per GB to
+    retrieve); null means there is no
+    registry storage fee. Count billed
+    GB-months of stored image layers,
+    prorating part months and counting
+    only paid GB-months past any free
+    allowance. It bills on the cloud
+    account, so neither the batch
+    lane, service tier nor data
+    residency changes it.
+    """
+    price = config.get(
+        "registry_storage_price_per_gb_month_usd", 0.10)
+    if not registry_storage_gb_months or not price:
+        return 0.0
+    return round(registry_storage_gb_months * price, 6)
+
+
 def code_execution_billed_minutes(code_execution_minutes):
     """Minutes actually billed for one container session.
 
@@ -3896,7 +3948,8 @@ def estimate_cost(model, tokens, config, input_tokens=None,
           hosted_zone_months=None,
           volume_gb_months=None,
           snapshot_gb_months=None,
-          file_storage_gb_months=None):
+          file_storage_gb_months=None,
+          registry_storage_gb_months=None):
     """Rough cost in USD. With a token split, input and output tokens
     are priced at their own rates; without one, half the tokens are
     assumed input and half output. Cached input tokens (a subset of
@@ -4469,6 +4522,17 @@ def estimate_cost(model, tokens, config, input_tokens=None,
     tier and data residency, and
     stacks with the disk snapshot
     fee.
+    registry_storage_gb_months adds
+    the per-GB-month container
+    registry storage fee (see
+    registry_storage_cost): stored
+    image layers bill for every month
+    they are kept, pulled or not,
+    owed with unknown chat tokens,
+    unchanged by batch lane, service
+    tier and data residency, and
+    stacks with the shared file
+    storage fee.
     A model declaring
     long_context_threshold_tokens re-rates the whole request when
     the input passes it (see long_context_rates): every input-side
@@ -4637,7 +4701,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + snapshot_cost(
                      config, snapshot_gb_months)
                  + file_storage_cost(
-                     config, file_storage_gb_months), 6)
+                     config, file_storage_gb_months)
+                 + registry_storage_cost(
+                     config, registry_storage_gb_months), 6)
     entry = config["models"][model]
     if input_tokens is not None or output_tokens is not None:
         in_tokens = input_tokens or 0
@@ -4847,7 +4913,9 @@ def estimate_cost(model, tokens, config, input_tokens=None,
                  + snapshot_cost(
                      config, snapshot_gb_months)
                  + file_storage_cost(
-                     config, file_storage_gb_months), 6)
+                     config, file_storage_gb_months)
+                 + registry_storage_cost(
+                     config, registry_storage_gb_months), 6)
 
 
 def month_spent(records, now=None):
@@ -4942,7 +5010,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
           hosted_zone_months=None,
           volume_gb_months=None,
           snapshot_gb_months=None,
-          file_storage_gb_months=None):
+          file_storage_gb_months=None,
+          registry_storage_gb_months=None):
     """Route one task and log the decision.
 
     override: None, or "cheap"/"medium"/"strong" to force that model
@@ -5649,6 +5718,16 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
     as the search fees. The log
     records "file_storage_gb_months"
     and "file_storage_cost_usd".
+    registry_storage_gb_months: billed
+    container registry storage
+    GB-months for this task, priced at
+    registry_storage_price_per_gb_month_usd
+    ($0.10 per GB-month by default) on
+    top of the token cost, with the
+    same baseline and budget treatment
+    as the search fees. The log
+    records "registry_storage_gb_months"
+    and "registry_storage_cost_usd".
     data_residency: inference is pinned to one geography (a
     regional processing endpoint, US-only inference_geo), so
     the token cost takes data_residency_multiplier (1.1 by
@@ -6287,6 +6366,15 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
             "file_storage_gb_months must be a "
             "non-negative number"
         )
+    if registry_storage_gb_months is not None and (
+        isinstance(registry_storage_gb_months, bool)
+        or not isinstance(registry_storage_gb_months, (int, float))
+        or registry_storage_gb_months < 0
+    ):
+        raise ValueError(
+            "registry_storage_gb_months must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -6599,7 +6687,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           hosted_zone_months=hosted_zone_months,
                           volume_gb_months=volume_gb_months,
                           snapshot_gb_months=snapshot_gb_months,
-                          file_storage_gb_months=file_storage_gb_months)
+                          file_storage_gb_months=file_storage_gb_months,
+                          registry_storage_gb_months=registry_storage_gb_months)
     strong_cost = estimate_cost("strong", tokens, config,
                                 input_tokens, output_tokens,
                                 cached_input_tokens,
@@ -6712,7 +6801,8 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
                           hosted_zone_months=hosted_zone_months,
                           volume_gb_months=volume_gb_months,
                           snapshot_gb_months=snapshot_gb_months,
-                          file_storage_gb_months=file_storage_gb_months)
+                          file_storage_gb_months=file_storage_gb_months,
+                          registry_storage_gb_months=registry_storage_gb_months)
     saved = round(strong_cost - cost, 6) if (
         tokens or cache_storage_tokens
         or search_context_size) else 0.0
@@ -7169,6 +7259,10 @@ def route(task, tokens, config, log_path, override=None, dry_run=False,
         record["file_storage_gb_months"] = file_storage_gb_months
         record["file_storage_cost_usd"] = (
             file_storage_cost(config, file_storage_gb_months))
+    if registry_storage_gb_months is not None:
+        record["registry_storage_gb_months"] = registry_storage_gb_months
+        record["registry_storage_cost_usd"] = (
+            registry_storage_cost(config, registry_storage_gb_months))
     if override is not None:
         record["override"] = True
     if context_escalated_from:
@@ -7274,7 +7368,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
           hosted_zone_months=None,
           volume_gb_months=None,
           snapshot_gb_months=None,
-          file_storage_gb_months=None):
+          file_storage_gb_months=None,
+          registry_storage_gb_months=None):
     """Route every task in the list and return a summary.
 
     Each task is routed through route(), so the budget and token caps
@@ -7940,6 +8035,15 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
             "file_storage_gb_months must be a "
             "non-negative number"
         )
+    if registry_storage_gb_months is not None and (
+        isinstance(registry_storage_gb_months, bool)
+        or not isinstance(registry_storage_gb_months, (int, float))
+        or registry_storage_gb_months < 0
+    ):
+        raise ValueError(
+            "registry_storage_gb_months must be a "
+            "non-negative number"
+        )
     if code_execution_minutes is not None and (
         isinstance(code_execution_minutes, bool)
         or not isinstance(code_execution_minutes, (int, float))
@@ -8145,7 +8249,8 @@ def route_batch(tasks, tokens, config, log_path, dry_run=False,
                           hosted_zone_months=hosted_zone_months,
                           volume_gb_months=volume_gb_months,
                           snapshot_gb_months=snapshot_gb_months,
-                          file_storage_gb_months=file_storage_gb_months)
+                          file_storage_gb_months=file_storage_gb_months,
+                          registry_storage_gb_months=registry_storage_gb_months)
         except ValueError as exc:
             failed.append((task, str(exc)))
             continue
@@ -8804,6 +8909,14 @@ def summarise(records):
             r.get("file_storage_cost_usd", 0.0)
             for r in records
         ), 4),
+        "registry_storage_gb_months": round(sum(
+            r.get("registry_storage_gb_months", 0)
+            for r in records
+        ), 6),
+        "registry_storage_cost_usd": round(sum(
+            r.get("registry_storage_cost_usd", 0.0)
+            for r in records
+        ), 4),
         "by_service_tier": {
             tier: sum(
                 1 for r in records if r.get("service_tier") == tier
@@ -8961,7 +9074,9 @@ def cmd_route(args):
                        snapshot_gb_months=(
                            args.snapshot_gb_months),
                        file_storage_gb_months=(
-                           args.file_storage_gb_months))
+                           args.file_storage_gb_months),
+                       registry_storage_gb_months=(
+                           args.registry_storage_gb_months))
     except ValueError as exc:
         # Bad override, a blown monthly budget or a token count over
         # the per-request cap, or --tokens mixed with a token split:
@@ -9589,6 +9704,14 @@ def cmd_route(args):
             f"(${record['file_storage_cost_usd']:.4f} "
             "in shared file storage fees)"
         )
+    if record.get("registry_storage_gb_months"):
+        print(
+            "Container registry storage: "
+            f"{record['registry_storage_gb_months']} "
+            "GB-months "
+            f"(${record['registry_storage_cost_usd']:.4f} "
+            "in container registry storage fees)"
+        )
     if (args.tokens or "input_tokens" in record
             or record.get("web_searches")
             or record.get("file_searches")
@@ -9664,7 +9787,8 @@ def cmd_route(args):
             or record.get("hosted_zone_months")
             or record.get("volume_gb_months")
             or record.get("snapshot_gb_months")
-            or record.get("file_storage_gb_months")):
+            or record.get("file_storage_gb_months")
+            or record.get("registry_storage_gb_months")):
         print(f"estimated cost: ${record['estimated_cost_usd']:.4f}")
         print(f"saved vs always-strong: ${record['saved_vs_strong_usd']:.4f}")
     if args.dry_run:
@@ -9839,7 +9963,9 @@ def cmd_route_batch(args):
                        snapshot_gb_months=(
                            args.snapshot_gb_months),
                        file_storage_gb_months=(
-                           args.file_storage_gb_months))
+                           args.file_storage_gb_months),
+                       registry_storage_gb_months=(
+                           args.registry_storage_gb_months))
     except ValueError as exc:
         # --tokens mixed with a token split: refused up front, before
         # any task is routed.
@@ -10482,6 +10608,14 @@ def cmd_stats(args):
             "GB-months "
             f"(${summary['file_storage_cost_usd']:.4f} "
             "in shared file storage fees)"
+        )
+    if summary.get("registry_storage_gb_months"):
+        print(
+            "Container registry storage: "
+            f"{summary['registry_storage_gb_months']} "
+            "GB-months "
+            f"(${summary['registry_storage_cost_usd']:.4f} "
+            "in container registry storage fees)"
         )
     if summary.get("by_service_tier"):
         tiers = ", ".join(
@@ -11442,6 +11576,18 @@ def main(argv=None):
                               "(file_storage_price_per_"
                               "gb_month_usd, $0.30 per "
                               "GB-month by default)")
+    p_route.add_argument("--registry-storage-gb-months",
+                         type=float, default=None,
+                         help="Billed container "
+                              "registry storage "
+                              "GB-months for this "
+                              "task, priced per "
+                              "GB-month on top of chat "
+                              "tokens "
+                              "(registry_storage_price_"
+                              "per_gb_month_usd, $0.10 "
+                              "per GB-month by "
+                              "default)")
     p_route.add_argument("--data-residency", action="store_true",
                          help="Price inference pinned to one "
                               "geography (regional processing / "
@@ -12124,6 +12270,15 @@ def main(argv=None):
                               "GB-month on top of chat "
                               "tokens "
                               "($0.30 per GB-month by "
+                              "default)")
+    p_batch.add_argument("--registry-storage-gb-months",
+                         type=float, default=None,
+                         help="Billed container "
+                              "registry storage "
+                              "GB-months per task, "
+                              "priced per GB-month on "
+                              "top of chat tokens "
+                              "($0.10 per GB-month by "
                               "default)")
     p_batch.add_argument("--data-residency", action="store_true",
                          help="Price every task with inference "
