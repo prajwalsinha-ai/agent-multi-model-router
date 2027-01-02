@@ -10315,3 +10315,119 @@ def test_cli_volume_batch_and_stats(tmp_path):
     assert summary["volume_gb_months"] == 25.0
     assert summary["volume_cost_usd"] == 2.0
     assert router.summarise([])["volume_gb_months"] == 0
+
+
+def test_estimate_cost_snapshot_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 20
+    # GB-months at $0.05 per GB-month adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        snapshot_gb_months=20) == 1.0015
+    assert router.snapshot_cost(config, 20) == 1.0
+    assert router.snapshot_cost(config, 0) == 0.0
+    assert router.snapshot_cost(config, None) == 0.0
+    config["snapshot_price_per_gb_month_usd"] = 0.0125
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        snapshot_gb_months=20) == 0.2515
+    for free in (None, 0):
+        config["snapshot_price_per_gb_month_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            snapshot_gb_months=20) == 0.0015
+    del config["snapshot_price_per_gb_month_usd"]
+    assert router.snapshot_cost(config, 20) == 1.0
+
+
+def test_snapshot_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        snapshot_gb_months=20) == 1.00075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        snapshot_gb_months=20) == 1.003
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        snapshot_gb_months=20) == 1.00165
+    # Disk snapshots stack with block volumes:
+    # 12.5 volume GB-months at $0.08 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        volume_gb_months=12.5,
+        snapshot_gb_months=20) == 2.0015
+
+
+def test_route_snapshot_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 2000, config,
+        str(log), snapshot_gb_months=20)
+    assert record["snapshot_gb_months"] == 20
+    assert record["snapshot_cost_usd"] == 1.0
+    assert record["estimated_cost_usd"] == 1.0015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "snapshot_gb_months" not in plain
+
+
+def test_snapshot_fee_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "call the model API", 0, config,
+        str(log), snapshot_gb_months=20)
+    assert record["estimated_cost_usd"] == 1.0
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.8
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route(
+            "call the model API", 0, config,
+            str(log), snapshot_gb_months=20)
+
+
+def test_snapshot_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "20", True):
+        with pytest.raises(
+                ValueError, match="snapshot_gb_months"):
+            router.route(
+                "fix the typo", 2000, config, str(log),
+                snapshot_gb_months=bad)
+        with pytest.raises(
+                ValueError, match="snapshot_gb_months"):
+            router.route_batch(
+                ["fix the typo"], 2000, config,
+                str(log), snapshot_gb_months=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.05", True):
+        config["snapshot_price_per_gb_month_usd"] = bad_price
+        with pytest.raises(
+                ValueError, match="snapshot_price"):
+            router.validate_config(config)
+
+
+def test_cli_snapshot_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--snapshot-gb-months", "20",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "Disk snapshots: 20.0 GB-months " \
+        "($1.0000 in disk snapshot fees)" in out.stdout
+    assert "estimated cost: $1.0015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("call the model API\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--snapshot-gb-months", "20",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "Disk snapshots: 40.0 GB-months " \
+        "($2.0000 in disk snapshot fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["snapshot_gb_months"] == 40.0
+    assert summary["snapshot_cost_usd"] == 2.0
+    assert router.summarise([])["snapshot_gb_months"] == 0
