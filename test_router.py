@@ -10431,3 +10431,119 @@ def test_cli_snapshot_batch_and_stats(tmp_path):
     assert summary["snapshot_gb_months"] == 40.0
     assert summary["snapshot_cost_usd"] == 2.0
     assert router.summarise([])["snapshot_gb_months"] == 0
+
+
+def test_estimate_cost_file_storage_fee(config):
+    # Cheap at 2000 tokens is $0.0015; 3
+    # GB-months at $0.30 per GB-month adds $0.90.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        file_storage_gb_months=3) == 0.9015
+    assert router.file_storage_cost(config, 3) == 0.9
+    assert router.file_storage_cost(config, 0) == 0.0
+    assert router.file_storage_cost(config, None) == 0.0
+    config["file_storage_price_per_gb_month_usd"] = 0.16
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        file_storage_gb_months=3) == 0.4815
+    for free in (None, 0):
+        config["file_storage_price_per_gb_month_usd"] = free
+        assert router.estimate_cost(
+            "cheap", 2000, config,
+            file_storage_gb_months=3) == 0.0015
+    del config["file_storage_price_per_gb_month_usd"]
+    assert router.file_storage_cost(config, 3) == 0.9
+
+
+def test_file_storage_fee_flat_across_lanes(config):
+    assert router.estimate_cost(
+        "cheap", 2000, config, batch_api=True,
+        file_storage_gb_months=3) == 0.90075
+    assert router.estimate_cost(
+        "cheap", 2000, config, service_tier="priority",
+        file_storage_gb_months=3) == 0.903
+    assert router.estimate_cost(
+        "cheap", 2000, config, data_residency=True,
+        file_storage_gb_months=3) == 0.90165
+    # Shared file storage stacks with disk snapshots:
+    # 20 snapshot GB-months at $0.05 adds $1.00.
+    assert router.estimate_cost(
+        "cheap", 2000, config,
+        snapshot_gb_months=20,
+        file_storage_gb_months=3) == 1.9015
+
+
+def test_route_file_storage_logs_and_baseline(
+        tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "fix the typo in the README", 2000, config,
+        str(log), file_storage_gb_months=3)
+    assert record["file_storage_gb_months"] == 3
+    assert record["file_storage_cost_usd"] == 0.9
+    assert record["estimated_cost_usd"] == 0.9015
+    assert record["saved_vs_strong_usd"] == 0.0165
+    plain = router.route("fix the typo in the README", 2000, config,
+                         str(log))
+    assert "file_storage_gb_months" not in plain
+
+
+def test_file_storage_fee_unknown_tokens(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    record = router.route(
+        "call the model API", 0, config,
+        str(log), file_storage_gb_months=3)
+    assert record["estimated_cost_usd"] == 0.9
+    assert record["saved_vs_strong_usd"] == 0.0
+    config["monthly_budget_usd"] = 0.8
+    with pytest.raises(ValueError, match="monthly budget"):
+        router.route(
+            "call the model API", 0, config,
+            str(log), file_storage_gb_months=3)
+
+
+def test_file_storage_validation(tmp_path, config):
+    log = tmp_path / "log.jsonl"
+    for bad in (-1, "3", True):
+        with pytest.raises(
+                ValueError, match="file_storage_gb_months"):
+            router.route(
+                "fix the typo", 2000, config, str(log),
+                file_storage_gb_months=bad)
+        with pytest.raises(
+                ValueError, match="file_storage_gb_months"):
+            router.route_batch(
+                ["fix the typo"], 2000, config,
+                str(log), file_storage_gb_months=bad)
+    assert router.read_log(str(log)) == []
+    for bad_price in (-1, "0.30", True):
+        config["file_storage_price_per_gb_month_usd"] = bad_price
+        with pytest.raises(
+                ValueError, match="file_storage_price"):
+            router.validate_config(config)
+
+
+def test_cli_file_storage_batch_and_stats(tmp_path):
+    log = tmp_path / "log.jsonl"
+    out = _cli(tmp_path, "route", "--task",
+               "fix the typo in the README", "--tokens", "2000",
+               "--file-storage-gb-months", "3",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    assert "Shared file storage: 3.0 GB-months " \
+        "($0.9000 in shared file storage fees)" in out.stdout
+    assert "estimated cost: $0.9015" in out.stdout
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("call the model API\n", encoding="utf-8")
+    out = _cli(tmp_path, "route-batch", "--file", str(tasks),
+               "--tokens", "2000",
+               "--file-storage-gb-months", "3",
+               "--log", str(log))
+    assert out.returncode == 0, out.stderr
+    out = _cli(tmp_path, "stats", "--log", str(log))
+    assert "Shared file storage: 6.0 GB-months " \
+        "($1.8000 in shared file storage fees)" in out.stdout
+    summary = router.summarise(router.read_log(str(log)))
+    assert summary["file_storage_gb_months"] == 6.0
+    assert summary["file_storage_cost_usd"] == 1.8
+    assert router.summarise([])["file_storage_gb_months"] == 0
